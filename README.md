@@ -10,7 +10,7 @@ Back up Git repositories. go-git-em keeps a mirror of each repository and, when 
 go install github.com/alexycodes/go-git-em/cmd/gge@latest
 ```
 
-Building needs Go 1.27.3 or later. Running needs `git` 2.29 or later, and `ssh` for ssh URLs. Your git and ssh configuration applies.
+Building needs Go 1.27.5 or later. Running needs `git` 2.29 or later, and `ssh` for ssh URLs. Your git and ssh configuration applies.
 
 ## Quick start
 
