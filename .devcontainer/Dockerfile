@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         vim && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=golang:1.27.3-alpine /usr/local/go/ /usr/local/go/
+COPY --from=golang:1.27.5-alpine /usr/local/go/ /usr/local/go/
 COPY --from=golangci/golangci-lint:v2.15-alpine /usr/bin/golangci-lint /usr/local/go/bin/golangci-lint
 
 ENV PATH="$PATH:/usr/local/go/bin:/root/go/bin"
