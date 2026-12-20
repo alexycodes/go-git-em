@@ -1,6 +1,8 @@
-FROM debian:13.7-slim
+FROM debian:13.8-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         file \
