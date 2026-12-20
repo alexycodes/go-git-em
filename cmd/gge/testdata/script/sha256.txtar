@@ -1,0 +1,36 @@
+# A SHA-256 repository backs up, restores and checks like a SHA-1 one.
+exec git init -q --object-format=sha256 src
+exec git -C src add README
+exec git -C src commit -q -m one
+exec gge backup --config cfg.yaml
+stderr 'result=created'
+exec git -C out/mirror.git config extensions.objectFormat
+stdout '^sha256$'
+snapshots out 1
+restore out latest restored
+refs-equal src out latest
+
+# No upstream change: the newest snapshot is read whole, and kept.
+exec gge backup --config cfg.yaml
+stderr 'result=unchanged'
+! stderr 'level=(WARN|ERROR)'
+snapshots out 1
+
+# A fetch of a few objects leaves them loose in the mirror, for the check.
+exec git -C src commit -q --allow-empty -m two
+exec gge backup --config cfg.yaml
+stderr 'result=created'
+snapshots out 2
+refs-equal src out latest
+exec git -C out/mirror.git count-objects -v
+stdout '^count: [1-9]'
+exits 0 gge check --config cfg.yaml --full
+stderr 'result=intact snapshots=2 damaged=0 mirror=intact '
+! stderr 'level=(WARN|ERROR)'
+
+-- src/README --
+hello
+-- cfg.yaml --
+repositories:
+  - input: ./src
+    output: ./out

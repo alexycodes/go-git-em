@@ -22,6 +22,17 @@ stderr 'result=intact snapshots=2 '
 exits 2 gge validate --config keyed.yaml
 stderr 'ssh_key .*missing_key doesn.t exist'
 
+# No mirror, as after deleting a damaged one: the next backup clones it again,
+# and meanwhile the snapshots are all there is to check. A check doesn't
+# clone it.
+mv out/mirror.git mirror.git
+exits 0 gge check --config cfg.yaml --full
+stderr 'level=INFO msg=check .* result=intact snapshots=2 damaged=0 mirror=missing '
+! stderr 'level=(WARN|ERROR)'
+! exists out/mirror.git
+! exists out/test-restore.tmp
+mv mirror.git out/mirror.git
+
 # An output that doesn't exist: never backed up, or not mounted. It fails the
 # check, which creates nothing.
 exits 1 gge check --input ./src --output never

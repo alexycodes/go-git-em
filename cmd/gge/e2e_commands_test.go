@@ -198,13 +198,15 @@ func cmdRefsEqual(ts *testscript.TestScript, neg bool, args []string) {
 	if len(args) != 3 {
 		ts.Fatalf("usage: refs-equal <repo> <output> <n|latest>")
 	}
-	out, err := gitIn(ts, ts.MkAbs(args[0]), "show-ref", "--head")
+	dir := ts.MkAbs(args[0])
+	out, err := gitIn(ts, dir, "show-ref", "--head")
 	if err != nil && gitcmd.ExitCode(err) != 1 { // 1: no refs
 		ts.Fatalf("%v", err)
 	}
 	repo := sortedLines(out)
-	bundle := snapshotAt(ts, args[1], args[2])
-	snapshot := sortedLines(scriptGit(ts, filepath.Dir(bundle), "bundle", "list-heads", bundle))
+	// In the repository: before git 2.32, list-heads prints object names in
+	// the object format of the repository it runs in, SHA-1 outside one.
+	snapshot := sortedLines(scriptGit(ts, dir, "bundle", "list-heads", snapshotAt(ts, args[1], args[2])))
 	if slices.Equal(repo, snapshot) == neg {
 		ts.Fatalf("%s's refs:\n%s\nsnapshot %s's refs:\n%s", args[0], strings.Join(repo, "\n"), args[2], strings.Join(snapshot, "\n"))
 	}
