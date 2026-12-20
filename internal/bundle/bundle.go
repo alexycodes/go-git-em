@@ -17,11 +17,18 @@ import (
 // contains the current directory, or the bundle. Restore needs none: git
 // clone uses no repository but the one it creates.
 
-// Create writes a bundle of every ref in repo to path, and of HEAD if it
-// points at a commit, so that git clone of the bundle checks out the default
-// branch.
-func Create(ctx context.Context, git *gitcmd.Runner, repo, path string) error {
-	_, err := git.Run(ctx, "", "--git-dir="+repo, "bundle", "create", "--quiet", path, "--all")
+// Create writes a bundle of every ref in repo to path, but those whose names
+// start with one of the exclude prefixes, such as "refs/pull/". It also
+// writes HEAD if it points at a commit, even through an excluded ref, so that
+// git clone of the bundle checks out the default branch.
+func Create(ctx context.Context, git *gitcmd.Runner, repo, path string, exclude []string) error {
+	args := []string{"--git-dir=" + repo, "bundle", "create", "--quiet", path}
+	// An --exclude applies only to the --all that follows it: after --all,
+	// git ignores it. Its * crosses "/", so it matches what the prefix does.
+	for _, prefix := range exclude {
+		args = append(args, "--exclude="+prefix+"*")
+	}
+	_, err := git.Run(ctx, "", append(args, "--all")...)
 	return err
 }
 
