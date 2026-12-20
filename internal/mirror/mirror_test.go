@@ -332,55 +332,76 @@ func TestUsesLFSDamagedTree(t *testing.T) {
 }
 
 func TestVerify(t *testing.T) {
-	git, src, m := setup(t)
-	mustSync(t, m, src)
-	// A fetch of a few objects leaves them loose.
-	gittest.Commit(t, git, src, "loose", map[string]string{"loose.txt": "a loose blob\n"})
-	mustSync(t, m, src)
-	looseFile := func(object string) string {
-		id := gittest.Git(t, git, m.Path, "rev-parse", object)
-		return filepath.Join(m.Path, "objects", id[:2], id[2:])
-	}
-	blob, commit := looseFile("HEAD:loose.txt"), looseFile("HEAD")
-	original, err := os.ReadFile(blob)
-	if err != nil {
-		t.Fatalf("the fetched blob isn't loose: %v", err)
-	}
-	commitData, err := os.ReadFile(commit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Verify(t.Context()); err != nil {
-		t.Fatalf("intact mirror: %v", err)
-	}
+	// A loose object's name is its hash, in the repository's object format.
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			git := gittest.Runner(t)
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src")
+			gittest.Git(t, git, "", "init", "--quiet", "--object-format="+format, src)
+			gittest.Commit(t, git, src, "first", map[string]string{"README": "hello\n"})
+			m := &Mirror{Path: filepath.Join(dir, "out", "mirror.git"), Git: git}
+			mustSync(t, m, src)
+			// A fetch of a few objects leaves them loose.
+			gittest.Commit(t, git, src, "loose", map[string]string{"loose.txt": "a loose blob\n"})
+			mustSync(t, m, src)
+			if format == "sha256" { // a SHA-1 repository doesn't set it
+				if got := gittest.Git(t, git, m.Path, "config", "extensions.objectFormat"); got != format {
+					t.Fatalf("the mirror's object format is %q, want %s", got, format)
+				}
+			}
+			looseFile := func(object string) string {
+				id := gittest.Git(t, git, m.Path, "rev-parse", object)
+				return filepath.Join(m.Path, "objects", id[:2], id[2:])
+			}
+			blob, commit := looseFile("HEAD:loose.txt"), looseFile("HEAD")
+			original, err := os.ReadFile(blob)
+			if err != nil {
+				t.Fatalf("the fetched blob isn't loose: %v", err)
+			}
+			commitData, err := os.ReadFile(commit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Where git writes an object before renaming it into place: a killed
+			// git leaves it there, half written.
+			tmp := filepath.Join(filepath.Dir(blob), "tmp_obj_a1B2c3")
+			if err := os.WriteFile(tmp, []byte("not zlib"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Verify(t.Context()); err != nil {
+				t.Fatalf("intact mirror: %v", err)
+			}
 
-	for name, data := range map[string][]byte{
-		"garbage":               []byte("not zlib"),
-		"another object's data": commitData, // inflates, but hashes to the commit's name
-	} {
-		if err := os.Chmod(blob, 0o644); err != nil { // git writes objects read-only
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(blob, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.Verify(t.Context()); !errors.Is(err, ErrDamaged) {
-			t.Errorf("%s: Verify = %v, want ErrDamaged", name, err)
-		}
-	}
-	if err := os.WriteFile(blob, original, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Verify(t.Context()); err != nil {
-		t.Fatalf("restored: %v", err)
-	}
+			for name, data := range map[string][]byte{
+				"garbage":               []byte("not zlib"),
+				"another object's data": commitData, // inflates, but hashes to the commit's name
+			} {
+				if err := os.Chmod(blob, 0o644); err != nil { // git writes objects read-only
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(blob, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Verify(t.Context()); !errors.Is(err, ErrDamaged) {
+					t.Errorf("%s: Verify = %v, want ErrDamaged", name, err)
+				}
+			}
+			if err := os.WriteFile(blob, original, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Verify(t.Context()); err != nil {
+				t.Fatalf("restored: %v", err)
+			}
 
-	// Damage in a pack is git's to report.
-	if err := gittest.DamageObject(t.Context(), git, m.Path, "HEAD~1:README"); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Verify(t.Context()); gitcmd.ExitCode(err) <= 0 {
-		t.Errorf("damaged pack: Verify = %v, want git's exit status", err)
+			// Damage in a pack is git's to report.
+			if err := gittest.DamageObject(t.Context(), git, m.Path, "HEAD~1:README"); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Verify(t.Context()); gitcmd.ExitCode(err) <= 0 {
+				t.Errorf("damaged pack: Verify = %v, want git's exit status", err)
+			}
+		})
 	}
 }
 

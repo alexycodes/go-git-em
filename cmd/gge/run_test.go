@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -382,6 +383,57 @@ func TestSetFromEnv(t *testing.T) {
 	fs.Visit(func(f *flag.Flag) { set = append(set, f.Name) })
 	if want := []string{"a", "b", "n"}; !reflect.DeepEqual(set, want) {
 		t.Errorf("set flags = %v, want %v", set, want)
+	}
+}
+
+// The other tests give --parallel only values it refuses.
+func TestParallel(t *testing.T) {
+	env := map[string]string{"GOGITEM_PARALLEL": "3"}
+	for _, name := range []string{"backup", "cron", "check"} {
+		f := newFlags(command{name: name}, io.Discard)
+		if err := f.fs.Parse([]string{"--parallel", "2"}); err != nil || f.parallel.value != 2 {
+			t.Errorf("%s --parallel 2: parallel = %d, %v; want 2", name, f.parallel.value, err)
+		}
+		f = newFlags(command{name: name}, io.Discard)
+		if err := setFromEnv(f.fs, func(k string) string { return env[k] }); err != nil || f.parallel.value != 3 {
+			t.Errorf("%s with GOGITEM_PARALLEL=3: parallel = %d, %v; want 3", name, f.parallel.value, err)
+		}
+	}
+}
+
+// The test binary has neither link-time values nor VCS settings.
+func TestDescribeBuild(t *testing.T) {
+	goVersion := runtime.Version()
+	clone := &debug.BuildInfo{ // go build in a clone
+		Main: debug.Module{Version: "v0.0.0-20261218101500-4a3638d6f1e2"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs", Value: "git"},
+			{Key: "vcs.revision", Value: "4a3638d6f1e2c0b5e6a7d8f9a0b1c2d3e4f5a6b7"},
+			{Key: "vcs.time", Value: "2026-12-18T10:15:00Z"},
+		},
+	}
+	tests := []struct {
+		name    string
+		v, c, d string // as set at link time
+		info    *debug.BuildInfo
+		want    string
+	}{
+		{
+			name: "link-time values win", v: "1.0.0", c: "0123456789abcdef0123456789abcdef01234567", d: "2026-12-20T09:00:00Z", info: clone,
+			want: "go-git-em 1.0.0 (commit 0123456789abcdef0123456789abcdef01234567, built 2026-12-20T09:00:00Z, " + goVersion + ")",
+		},
+		{
+			name: "go build in a clone", info: clone,
+			want: "go-git-em v0.0.0-20261218101500-4a3638d6f1e2 (commit 4a3638d6f1e2c0b5e6a7d8f9a0b1c2d3e4f5a6b7, built 2026-12-18T10:15:00Z, " + goVersion + ")",
+		},
+		{name: "go install of a version", info: &debug.BuildInfo{Main: debug.Module{Version: "v1.0.0"}}, want: "go-git-em v1.0.0 (" + goVersion + ")"},
+		{name: "no version", info: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, want: "go-git-em dev (" + goVersion + ")"},
+		{name: "no build info", want: "go-git-em dev (" + goVersion + ")"},
+	}
+	for _, tt := range tests {
+		if got := describeBuild(tt.v, tt.c, tt.d, tt.info); got != tt.want {
+			t.Errorf("%s: describeBuild = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 

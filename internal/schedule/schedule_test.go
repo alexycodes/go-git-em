@@ -99,6 +99,46 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
+// standardChars are the characters of standard cron's fields: values, month
+// and day names, and "*", ",", "-" and "/".
+const standardChars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ*,-/"
+
+// FuzzParse checks that Parse accepts only standard cron, and that what it
+// accepts gives later times, on the minute. go test runs the seeds; to fuzz:
+//
+//	go test -fuzz FuzzParse ./internal/schedule
+func FuzzParse(f *testing.F) {
+	for _, spec := range []string{
+		"0 3 * * *", "*/20 9-17 * * mon-fri", "0 0 29 2 *", "0 0 1,* * 3", "0 3 1 jan *",
+		"", "0 0 * * * *", "@daily", "@every 6h", "0 3 ? * *", "CRON_TZ=UTC", "5/20 * * * *",
+		"*-5/2 * * * *", "0,,30 * * * *", "+5 * * * *", "0 0 30 2 *",
+	} {
+		f.Add(spec)
+	}
+	starts := []time.Time{
+		time.Date(2026, 11, 1, 10, 30, 0, 0, time.UTC),
+		time.Date(2028, 2, 28, 23, 59, 59, 999, time.UTC),
+	}
+	f.Fuzz(func(t *testing.T, spec string) {
+		s, err := Parse(spec)
+		if err != nil {
+			return
+		}
+		fields := strings.Fields(spec)
+		if len(fields) != 5 || strings.ContainsFunc(strings.Join(fields, ""), func(r rune) bool { return !strings.ContainsRune(standardChars, r) }) {
+			t.Fatalf("Parse(%q) accepted what isn't standard cron", spec)
+		}
+		for _, start := range starts {
+			// Zero if the next time is more than 5 years after start:
+			// robfig/cron looks no further.
+			next := s.Next(start)
+			if !next.IsZero() && (!next.After(start) || next.Second() != 0 || next.Nanosecond() != 0) {
+				t.Errorf("Parse(%q).Next(%v) = %v, want a later time on the minute", spec, start, next)
+			}
+		}
+	})
+}
+
 func TestParseEvery(t *testing.T) {
 	acceptEvery(t)
 	from := time.Date(2026, 11, 1, 10, 30, 0, 0, time.UTC)

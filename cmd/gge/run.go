@@ -422,8 +422,14 @@ func credentials(repos []config.Repository) *strings.Replacer {
 
 // versionString describes this build: its version, commit, build date and Go version.
 func versionString() string {
-	v, c, d := version, commit, date
-	if info, ok := debug.ReadBuildInfo(); ok {
+	info, _ := debug.ReadBuildInfo()
+	return describeBuild(version, commit, date, info)
+}
+
+// describeBuild is versionString, given the values set at link time and the
+// build info, if any, which fills in those that aren't.
+func describeBuild(v, c, d string, info *debug.BuildInfo) string {
+	if info != nil {
 		if v == "" && info.Main.Version != "(devel)" {
 			v = info.Main.Version
 		}
