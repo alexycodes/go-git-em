@@ -60,6 +60,7 @@ func symlink(t *testing.T, oldname, newname string) {
 func TestLoad(t *testing.T) {
 	dir := t.TempDir()
 	path := writeFile(t, dir, "go-git-em.yaml", `
+parallel: 2
 defaults:
   schedule: "0 0 * * *"
   retention: 30
@@ -85,6 +86,7 @@ repositories:
 		t.Fatal(err)
 	}
 	want := &File{
+		Parallel: new(2),
 		Defaults: Settings{Schedule: "0 0 * * *", Retention: new(30), Timeout: new(90 * time.Minute), SSHKey: "~/.ssh/id_ed25519", TestRestore: new(false), PullRequests: new(true)},
 		Repositories: []Repo{
 			{Input: "https://example.com/project.git", Output: "./backups/project", Schedule: "0 * * * *", Retention: new(0), TestRestore: new(true), PullRequests: new(false)},
@@ -142,22 +144,25 @@ repositories:
   - input: a
     output: b
     shedule: "0 0 * * *"
+    parallel: 2 # for the whole file, not one repository
 verbose: true
 `,
 			want: []string{
 				`line 2: unknown key "retension"`,
 				`line 6: unknown key "shedule"`,
-				`line 7: unknown key "verbose"`,
+				`line 7: unknown key "parallel"`,
+				`line 8: unknown key "verbose"`,
 			},
 		},
 		{
 			name:    "wrong types",
-			content: "defaults:\n  retention: many\n  timeout: 30\n  test_restore: maybe\n  pull_requests: 1\n",
+			content: "defaults:\n  retention: many\n  timeout: 30\n  test_restore: maybe\n  pull_requests: 1\nparallel: all\n",
 			want: []string{
 				"line 2: cannot unmarshal !!str `many` into int",
 				"line 3: cannot unmarshal !!int `30` into a duration such as 30m",
 				"line 4: cannot unmarshal !!str `maybe` into bool",
 				"line 5: cannot unmarshal !!int `1` into bool",
+				"line 6: cannot unmarshal !!str `all` into int",
 			},
 		},
 		{
@@ -536,7 +541,8 @@ func TestResolveDefaultKeyNoHome(t *testing.T) {
 
 func TestResolveProblems(t *testing.T) {
 	f := &File{
-		Path: abs("/etc/go-git-em/cfg.yaml"),
+		Path:     abs("/etc/go-git-em/cfg.yaml"),
+		Parallel: new(0),
 		Defaults: Settings{
 			Schedule:  "0 * * *",
 			Retention: new(-1),
@@ -562,6 +568,7 @@ func TestResolveProblems(t *testing.T) {
 		WorkDir: abs("/work"),
 	})
 	want := []string{
+		"parallel must be at least 1, got 0",
 		`defaults: schedule "0 * * *": expected exactly 5 fields, found 4: [0 * * *]`,
 		"defaults: retention must be 0 or more, got -1",
 		"defaults: timeout must be more than 0, got 0s",
@@ -580,8 +587,26 @@ func TestResolveProblems(t *testing.T) {
 	if got := problems(t, err); !slices.Equal(got, want) {
 		t.Errorf("problems =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if msg := err.Error(); !strings.HasPrefix(msg, "14 problems: defaults: schedule") {
+	if msg := err.Error(); !strings.HasPrefix(msg, "15 problems: parallel must be") {
 		t.Errorf("Error() = %q", msg)
+	}
+}
+
+func TestResolveParallel(t *testing.T) {
+	for parallel, want := range map[int][]string{
+		-1: {"parallel must be at least 1, got -1"},
+		0:  {"parallel must be at least 1, got 0"},
+		1:  nil,
+	} {
+		f := &File{Path: abs("/etc/go-git-em/cfg.yaml"), Parallel: &parallel, Repositories: []Repo{{Input: "src", Output: "out"}}}
+		_, err := Resolve(f, Options{WorkDir: abs("/work")})
+		var got []string
+		if err != nil {
+			got = problems(t, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("parallel %d: problems = %q, want %q", parallel, got, want)
+		}
 	}
 }
 

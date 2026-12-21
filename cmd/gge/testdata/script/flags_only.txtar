@@ -14,21 +14,19 @@ stdout '^    timeout: 30m0s$'
 exits 0 gge validate --input https://example.invalid/a.git --output out
 stdout '^  - input: https://example\.invalid/a\.git$'
 
-# The cron command needs --schedule. --retention and --ssh-key apply as well.
+# The cron command needs --schedule. gge validate, which doesn't take it, says
+# so.
 exits 2 gge cron --input ./src --output out
 stderr 'problem="--input repository \(\./src\): no schedule'
-chmod 600 key
-exits 0 gge validate --input ./src --output out --schedule '0 * * * *' --retention 3 --ssh-key key
-stdout '^    schedule: 0 \* \* \* \*$'
-stdout '^    retention: 3$'
-stdout '^    ssh_key: '${WORKRE}${SEP}'key$'
+exits 0 gge validate --input ./src --output out
+stderr 'level=WARN msg="no schedule: the cron command needs one, such as with --schedule"'
 
 # --input and --output go together, and --schedule and --retention need --input.
 exits 2 gge validate --input ./src
 stderr '^--input needs --output$'
 exits 2 gge validate --output out
 stderr '^--output needs --input'
-exits 2 gge validate --schedule '0 0 * * *' --retention 3
+exits 2 gge cron --schedule '0 0 * * *' --retention 3
 stderr '^--schedule needs --input'
 stderr '^--retention needs --input'
 
@@ -44,5 +42,9 @@ exits 0 gge backup --input ./src --output out
 snapshots out 1
 refs-equal src out latest
 
--- key --
-not a real key
+# --retention applies.
+exec git -C src commit -q --allow-empty -m two
+exits 0 gge backup --input ./src --output out --retention 1
+stderr 'result=created .* pruned=1'
+snapshots out 1
+refs-equal src out latest

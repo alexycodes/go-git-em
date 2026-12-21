@@ -6,7 +6,8 @@ stderr 'level=INFO msg="found git" version='
 ! stderr WARN
 stdout '^git: \d+\.\d+'
 stdout '^config: '${WORKRE}${SEP}'cfg\.yaml$'
-! stdout '^(mode|parallel|run_on_start):'
+stdout '^parallel: 2$'
+! stdout '^(mode|run_on_start):'
 stdout '^  - input: https://example\.invalid/project\.git$'
 stdout '^    output: '${WORKRE}${SEP}'backups'${SEP}'project$'
 stdout '^    schedule: 0 \* \* \* \*$'
@@ -30,8 +31,11 @@ exits 0 gge validate --config no_schedule.yaml
 stderr -count=1 'level=WARN msg="no schedule: the cron command needs one" output='${WORKRE}${SEP}'a input=https://example\.invalid/a\.git$'
 stdout '^  - input: https://example\.invalid/a\.git$'
 stdout '^  - input: https://example\.invalid/b\.git$'
+# parallel's default.
+stdout '^parallel: 4$'
 
 -- cfg.yaml --
+parallel: 2
 defaults:
   schedule: "0 0 * * *"
 repositories:
