@@ -24,12 +24,16 @@ exits 0 gge cron -h
 stderr '^  --schedule string$'
 stderr '^  --run-on-start$'
 stderr 'GOGITEM_LOG_LEVEL'
+! stderr 'GOGITEM_SCHEDULE'
+exits 0 gge validate -h
+! stderr '^  --schedule'
+stderr 'GOGITEM_SCHEDULE'
 
 # Each command takes only its own flags.
 exits 2 gge backup --schedule '0 0 * * *'
 stderr 'flag provided but not defined: -schedule'
-exits 2 gge validate --run-on-start=false
-stderr 'flag provided but not defined: -run-on-start'
+exits 2 gge validate --schedule '0 0 * * *'
+stderr 'flag provided but not defined: -schedule'
 exits 2 gge backup --no-such-flag
 stderr 'flag provided but not defined: -no-such-flag'
 ! stdout .

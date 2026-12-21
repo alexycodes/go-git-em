@@ -85,7 +85,8 @@ type Options struct {
 	// Its relative paths resolve against WorkDir.
 	Input *Repo
 	// SSHKey (--ssh-key) replaces defaults.ssh_key. It resolves against WorkDir.
-	SSHKey string
+	// SSHKeyLabel names it in problems.
+	SSHKey, SSHKeyLabel string
 	// Cron is the cron command, which needs a schedule for every repository.
 	// Offline is a command that connects nowhere, so ssh_key isn't checked:
 	// keys are checked only where they're used.
@@ -181,7 +182,7 @@ func Resolve(f *File, opts Options) ([]Repository, error) {
 	// resolved and checked only if some repository uses it.
 	keyLabel, keyPath, keyDir := "defaults", f.Defaults.SSHKey, fileDir
 	if opts.SSHKey != "" {
-		keyLabel, keyPath, keyDir = "--ssh-key", opts.SSHKey, opts.WorkDir
+		keyLabel, keyPath, keyDir = opts.SSHKeyLabel, opts.SSHKey, opts.WorkDir
 	}
 	defaultKey, defaultKeyUsed := "", false
 

@@ -68,16 +68,16 @@ Flags go after the command, and `gge <command> -h` lists them:
 |---|---|:-:|:-:|:-:|:-:|---|
 | `--config` | `go-git-em.yaml` | ✓ | ✓ | ✓ | ✓ | Config file. By default, `go-git-em.yaml` in the current directory, unless `--input` is given. |
 | `--input`, `--output` | | ✓ | ✓ | ✓ | ✓ | One repository without a config file |
-| `--schedule` | | | ✓ | | ✓ | The `--input` repository's `schedule` |
-| `--retention` | | ✓ | ✓ | | ✓ | The `--input` repository's `retention` |
-| `--ssh-key` | | ✓ | ✓ | | ✓ | Default `ssh_key` |
-| `--parallel` | `4` | ✓ | ✓ | ✓ | ✓ | Repositories at once. Wins over the config file's `parallel`. |
+| `--schedule` | | | ✓ | | | The `--input` repository's `schedule` |
+| `--retention` | | ✓ | ✓ | | | The `--input` repository's `retention` |
+| `--ssh-key` | | ✓ | ✓ | | | Default `ssh_key` |
+| `--parallel` | `4` | ✓ | ✓ | ✓ | | Repositories at once. Wins over the config file's `parallel`. |
 | `--run-on-start` | `true` | | ✓ | | | Back up everything at startup |
 | `--full` | | | | ✓ | | Also restore every snapshot as a test |
 | `--log-level` | `info` | ✓ | ✓ | ✓ | ✓ | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | ✓ | ✓ | ✓ | ✓ | `text` or `json` |
 
-Every flag can also be set with an environment variable: `GOGITEM_` and the flag's name, such as `GOGITEM_LOG_LEVEL`. A command ignores the variables of flags it doesn't take.
+Every flag can also be set with an environment variable: `GOGITEM_` and the flag's name, such as `GOGITEM_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GOGITEM_SCHEDULE`, `GOGITEM_RETENTION`, `GOGITEM_SSH_KEY` and `GOGITEM_PARALLEL`, to print the values the other commands would use.
 
 ## Backups
 
