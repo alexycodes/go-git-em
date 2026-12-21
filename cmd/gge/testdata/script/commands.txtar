@@ -28,8 +28,8 @@ stderr 'GOGITEM_LOG_LEVEL'
 # Each command takes only its own flags.
 exits 2 gge backup --schedule '0 0 * * *'
 stderr 'flag provided but not defined: -schedule'
-exits 2 gge validate --parallel 2
-stderr 'flag provided but not defined: -parallel'
+exits 2 gge validate --run-on-start=false
+stderr 'flag provided but not defined: -run-on-start'
 exits 2 gge backup --no-such-flag
 stderr 'flag provided but not defined: -no-such-flag'
 ! stdout .

@@ -26,12 +26,19 @@ import (
 // section sets.
 const DefaultTimeout = 30 * time.Minute
 
+// DefaultParallel is how many repositories to back up or check at once when
+// neither a flag nor the config file says.
+const DefaultParallel = 4
+
 // DefaultFile is the config file read from the current directory when no
 // other is given, and no repository comes from flags either.
 const DefaultFile = "go-git-em.yaml"
 
 // File is a config file as written.
 type File struct {
+	// Parallel is how many repositories to back up or check at once, or nil
+	// if it isn't set. --parallel wins over it.
+	Parallel *int `yaml:"parallel"`
 	// Defaults apply to every repository that doesn't set the field itself.
 	Defaults     Settings `yaml:"defaults"`
 	Repositories []Repo   `yaml:"repositories"`
@@ -165,6 +172,10 @@ func Resolve(f *File, opts Options) ([]Repository, error) {
 	}
 	r := resolver{home: opts.Home, outputs: map[string]outputUse{}}
 
+	// Checked even if --parallel replaces it, like the settings below.
+	if f.Parallel != nil && *f.Parallel < 1 {
+		r.addf("parallel must be at least 1, got %d", *f.Parallel)
+	}
 	r.checkSettings("defaults", f.Defaults)
 	// The default key is defaults.ssh_key, or --ssh-key in its place. It's
 	// resolved and checked only if some repository uses it.

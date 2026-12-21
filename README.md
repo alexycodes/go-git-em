@@ -38,7 +38,7 @@ gge check          # check the backups made so far
 
 ## Configuration
 
-Set each key on a repository, or under `defaults` for all of them. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
+Set each key on a repository, or under `defaults` for all of them, except `parallel`, which goes at the top level. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
 
 | Key | Default | |
 |---|---|---|
@@ -50,6 +50,7 @@ Set each key on a repository, or under `defaults` for all of them. Relative path
 | `ssh_key` | ssh's own | Private key for ssh URLs |
 | `test_restore` | `true` | Restore each new snapshot as a test before keeping it. Takes about as long as a clone, within `timeout`, and as much free space as the snapshot while it runs. |
 | `pull_requests` | `false` | Also keep review refs in snapshots: pull requests on GitHub, Gitea and Forgejo (`refs/pull/*`) and Bitbucket Data Center (`refs/pull-requests/*`), and merge requests on GitLab (`refs/merge-requests/*`). They change often, so an active repository then gets a new snapshot on almost every run. The mirror keeps them either way. |
+| `parallel` | `4` | How many repositories to back up or check at once. Top level only. |
 
 Commands:
 
@@ -70,7 +71,7 @@ Flags go after the command, and `gge <command> -h` lists them:
 | `--schedule` | | | ✓ | | ✓ | The `--input` repository's `schedule` |
 | `--retention` | | ✓ | ✓ | | ✓ | The `--input` repository's `retention` |
 | `--ssh-key` | | ✓ | ✓ | | ✓ | Default `ssh_key` |
-| `--parallel` | `4` | ✓ | ✓ | ✓ | | Repositories at once |
+| `--parallel` | `4` | ✓ | ✓ | ✓ | ✓ | Repositories at once. Wins over the config file's `parallel`. |
 | `--run-on-start` | `true` | | ✓ | | | Back up everything at startup |
 | `--full` | | | | ✓ | | Also restore every snapshot as a test |
 | `--log-level` | `info` | ✓ | ✓ | ✓ | ✓ | `debug`, `info`, `warn` or `error` |

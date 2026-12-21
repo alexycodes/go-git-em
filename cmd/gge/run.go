@@ -181,20 +181,21 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		logger.WarnContext(ctx, "this system can't lock outputs: two go-git-em processes could use one at once")
 	}
 
+	parallel := resolveParallel(f.parallel.value, file)
 	runBackup := func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.Result, error) {
 		return (&backup.Job{Repo: repo, Git: git, Log: log}).Run(ctx)
 	}
 	switch name {
 	case "validate":
-		return printReport(ctx, logger, stdout, validateReport{Git: gitVersion, Config: filePath(file), Repositories: repos})
+		return printReport(ctx, logger, stdout, validateReport{Git: gitVersion, Config: filePath(file), Parallel: parallel, Repositories: repos})
 	case "backup":
-		return runOnce(ctx, logger, repos, f.parallel.value, runBackup)
+		return runOnce(ctx, logger, repos, parallel, runBackup)
 	case "check":
-		return runCheck(ctx, logger, repos, f.parallel.value, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.CheckResult, error) {
+		return runCheck(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.CheckResult, error) {
 			return (&backup.Job{Repo: repo, Git: git, Log: log}).Check(ctx, f.full)
 		})
 	default:
-		return runDaemon(ctx, logger, repos, f.parallel.value, f.runOnStart, runBackup)
+		return runDaemon(ctx, logger, repos, parallel, f.runOnStart, runBackup)
 	}
 }
 
@@ -204,7 +205,7 @@ type flags struct {
 	fs                                      *flag.FlagSet
 	config, input, output, schedule, sshKey string
 	retention                               int
-	parallel                                minIntFlag
+	parallel                                minIntFlag // 0 if not set
 	runOnStart, full                        bool
 	logLevel, logFormat                     choiceFlag
 }
@@ -213,7 +214,7 @@ type flags struct {
 func newFlags(cmd command, w io.Writer) *flags {
 	f := &flags{
 		fs:         flag.NewFlagSet("go-git-em "+cmd.name, flag.ContinueOnError),
-		parallel:   minIntFlag{value: 4, min: 1},
+		parallel:   minIntFlag{min: 1},
 		runOnStart: true,
 		logLevel:   choiceFlag{value: "info", choices: []string{"debug", "info", "warn", "error"}},
 		logFormat:  choiceFlag{value: "text", choices: []string{"text", "json"}},
@@ -234,11 +235,12 @@ func newFlags(cmd command, w io.Writer) *flags {
 		fs.IntVar(&f.retention, "retention", 0, "snapshots to keep for the --input repository, 0 for all (default: defaults.retention, else all)")
 		fs.StringVar(&f.sshKey, "ssh-key", "", "private key file for ssh inputs; replaces defaults.ssh_key")
 	}
+	parallelDefault := fmt.Sprintf(" (default: the config file's parallel, else %d)", config.DefaultParallel)
 	switch cmd.name {
-	case "backup", "cron":
-		fs.Var(&f.parallel, "parallel", "maximum number of backups running at once")
+	case "backup", "cron", "validate": // validate only checks and prints it
+		fs.Var(&f.parallel, "parallel", "maximum number of backups running at once"+parallelDefault)
 	case "check":
-		fs.Var(&f.parallel, "parallel", "maximum number of repositories checked at once")
+		fs.Var(&f.parallel, "parallel", "maximum number of repositories checked at once"+parallelDefault)
 		fs.BoolVar(&f.full, "full", false, "also restore every snapshot as a test: slower, and needs free space for a copy of one snapshot per repository checked at once")
 	}
 	if cmd.name == "cron" {
@@ -268,6 +270,7 @@ func configPath(flagValue string, set map[string]bool) (path string, byDefault b
 type validateReport struct {
 	Git          string              `yaml:"git"`
 	Config       string              `yaml:"config,omitempty"`
+	Parallel     int                 `yaml:"parallel"`
 	Repositories []config.Repository `yaml:"repositories"`
 }
 
@@ -297,6 +300,18 @@ func filePath(file *config.File) string {
 		return ""
 	}
 	return file.Path
+}
+
+// resolveParallel returns how many repositories to back up or check at once:
+// flagValue (0 if not set), else the config file's, else the default.
+func resolveParallel(flagValue int, file *config.File) int {
+	switch {
+	case flagValue > 0:
+		return flagValue
+	case file != nil && file.Parallel != nil:
+		return *file.Parallel // config.Resolve has checked it
+	}
+	return config.DefaultParallel
 }
 
 // usage prints the commands.

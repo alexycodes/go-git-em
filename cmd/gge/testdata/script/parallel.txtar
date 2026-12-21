@@ -1,0 +1,30 @@
+# The config file's parallel limits how many repositories are backed up at
+# once. The server never answers, so a stop signal interrupts the backups that
+# had started, and skips the one still waiting for its turn.
+expandenv cfg.yaml
+! exec gge backup --config cfg.yaml --log-level debug &
+waitfor servers.log 30s 'hang: GET /hang/a.git/'
+waitfor servers.log 30s 'hang: GET /hang/b.git/'
+sigterm
+wait
+stderr -count=2 'msg=backup .* result=interrupted '
+stderr -count=1 'msg=backup output='${WORKRE}${SEP}'c .* result=skipped reason=interrupted$'
+! grep '/hang/c\.git' servers.log
+
+# --parallel wins over it: all three start.
+! exec gge backup --config cfg.yaml --log-level debug --parallel 3 &
+waitfor servers.log 30s 'hang: GET /hang/c.git/'
+sigterm
+wait
+stderr -count=3 'msg=backup .* result=interrupted '
+! stderr 'result=skipped'
+
+-- cfg.yaml --
+parallel: 2
+repositories:
+  - input: $GITHTTP/hang/a.git
+    output: a
+  - input: $GITHTTP/hang/b.git
+    output: b
+  - input: $GITHTTP/hang/c.git
+    output: c

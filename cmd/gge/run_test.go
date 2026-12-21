@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -68,7 +69,8 @@ func TestRun(t *testing.T) {
 		{"unknown flag", []string{"backup", "-nope"}, exitUsage, "", "flag provided but not defined: -nope"},
 		{"backup ignores schedules", []string{"backup", "--schedule", "0 0 * * *"}, exitUsage, "", "flag provided but not defined: -schedule"},
 		{"only cron backs up at startup", []string{"backup", "--run-on-start=false"}, exitUsage, "", "flag provided but not defined: -run-on-start"},
-		{"validate runs no backups", []string{"validate", "--parallel", "2"}, exitUsage, "", "flag provided but not defined: -parallel"},
+		{"validate runs no backups", []string{"validate", "--run-on-start=false"}, exitUsage, "", "flag provided but not defined: -run-on-start"},
+		{"help says where parallel's default comes from", []string{"cron", "-h"}, exitOK, "", "running at once (default: the config file's parallel, else 4)\n"},
 		{"help lists check", []string{"-h"}, exitOK, "", "\n  check     check the snapshots and mirrors already backed up"},
 		{"check has --full", []string{"check", "-h"}, exitOK, "", "\n  --full\n"},
 		{"only check has --full", []string{"backup", "--full"}, exitUsage, "", "flag provided but not defined: -full"},
@@ -186,7 +188,8 @@ func TestRunEnv(t *testing.T) {
 func TestRunValidate(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "cfg.yaml")
-	if err := os.WriteFile(cfg, []byte(`defaults:
+	if err := os.WriteFile(cfg, []byte(`parallel: 2
+defaults:
   schedule: "0 0 * * *"
   retention: 10
 repositories:
@@ -220,8 +223,8 @@ repositories:
 	if err := dec.Decode(&report); err != nil {
 		t.Fatalf("stdout isn't the YAML report: %v\n%s", err, stdout)
 	}
-	if report.Git == "" || report.Config != cfg {
-		t.Errorf("report = git %q, config %q", report.Git, report.Config)
+	if report.Git == "" || report.Config != cfg || report.Parallel != 2 {
+		t.Errorf("report = git %q, config %q, parallel %d", report.Git, report.Config, report.Parallel)
 	}
 	want := []config.Repository{
 		{Input: "https://example.com/a.git", Output: filepath.Join(dir, "a"), Schedule: "0 0 * * *", Retention: 10, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true},
@@ -386,10 +389,11 @@ func TestSetFromEnv(t *testing.T) {
 	}
 }
 
-// The other tests give --parallel only values it refuses.
+// Each command that takes --parallel reads the flag and its variable.
+// TestRunParallel checks what run does with them.
 func TestParallel(t *testing.T) {
 	env := map[string]string{"GOGITEM_PARALLEL": "3"}
-	for _, name := range []string{"backup", "cron", "check"} {
+	for _, name := range []string{"backup", "cron", "check", "validate"} {
 		f := newFlags(command{name: name}, io.Discard)
 		if err := f.fs.Parse([]string{"--parallel", "2"}); err != nil || f.parallel.value != 2 {
 			t.Errorf("%s --parallel 2: parallel = %d, %v; want 2", name, f.parallel.value, err)
@@ -398,6 +402,78 @@ func TestParallel(t *testing.T) {
 		if err := setFromEnv(f.fs, func(k string) string { return env[k] }); err != nil || f.parallel.value != 3 {
 			t.Errorf("%s with GOGITEM_PARALLEL=3: parallel = %d, %v; want 3", name, f.parallel.value, err)
 		}
+	}
+}
+
+// How many repositories run works on at once comes from --parallel, else its
+// variable, else the config file, else the default. The fake git never
+// finishes, so stopping run interrupts the repositories that had started, and
+// skips those still waiting.
+func TestRunParallel(t *testing.T) {
+	bin := t.TempDir()
+	shtest.Script(t, bin, "git", `if [ "$1" = version ]; then echo "git version 2.99.0"; exit; fi
+: > "$STARTED/$$"
+exec sleep 60
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const repositories = 5
+	tests := []struct {
+		name     string
+		command  string
+		file     string // the config file's parallel line
+		variable string
+		flags    []string
+		want     int
+	}{
+		{"default", "backup", "", "", nil, 4},
+		{"config file", "backup", "parallel: 2\n", "", nil, 2},
+		{"variable", "backup", "parallel: 2\n", "3", nil, 3},
+		{"flag", "backup", "parallel: 2\n", "3", []string{"--parallel", "1"}, 1},
+		{"cron", "cron", "parallel: 2\n", "", nil, 2},
+		{"check", "check", "parallel: 2\n", "", nil, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			started := t.TempDir() // a file per git that never finishes
+			t.Setenv("STARTED", started)
+			dir := t.TempDir()
+			cfg := tt.file + "defaults:\n  schedule: \"0 0 * * *\"\nrepositories:\n"
+			for i := range repositories {
+				cfg += fmt.Sprintf("  - input: src\n    output: out%d\n", i)
+				// A check runs git only on a mirror's packs.
+				pack := filepath.Join(dir, fmt.Sprintf("out%d", i), "mirror.git", "objects", "pack")
+				if err := os.MkdirAll(pack, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(pack, "pack-1.idx"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(dir, "cfg.yaml")
+			if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				poll(30*time.Second, func() bool {
+					entries, err := os.ReadDir(started)
+					return err == nil && len(entries) >= tt.want
+				})
+				cancel()
+			}()
+			getenv := func(k string) string { return map[string]string{"GOGITEM_PARALLEL": tt.variable}[k] }
+			args := append([]string{tt.command, "--config", path, "--log-level", "debug"}, tt.flags...)
+			var logs bytes.Buffer
+			run(ctx, args, getenv, io.Discard, &logs)
+			interrupted := strings.Count(logs.String(), " result=interrupted ")
+			waiting := strings.Count(logs.String(), " result=skipped reason=interrupted\n")
+			if interrupted != tt.want || waiting != repositories-tt.want {
+				t.Errorf("%d repositories at once and %d waiting, want %d and %d:\n%s", interrupted, waiting, tt.want, repositories-tt.want, logs.String())
+			}
+		})
 	}
 }
 

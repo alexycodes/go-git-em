@@ -3,8 +3,9 @@
 chmod 644 open_key
 exits 2 gge validate --config problems.yaml
 # Windows has no key permissions to check.
-[!windows] stderr -count=8 'level=ERROR msg="invalid config" problem='
-[windows] stderr -count=7 'level=ERROR msg="invalid config" problem='
+[!windows] stderr -count=9 'level=ERROR msg="invalid config" problem='
+[windows] stderr -count=8 'level=ERROR msg="invalid config" problem='
+stderr 'problem="parallel must be at least 1, got 0"'
 stderr 'problem="defaults: schedule \\"0 3 \* \*\\": expected exactly 5 fields, found 4'
 stderr 'problem="repository 1 \(\./src\): output is required"'
 stderr 'problem="repository 2 \(https://example\.invalid/b\.git\): retention must be 0 or more, got -1"'
@@ -18,9 +19,13 @@ stderr 'problem="repository 7 \(https://example\.invalid/g\.git\): timeout must 
 
 # A backup stops the same way, and creates nothing.
 exits 2 gge backup --config problems.yaml
-[!windows] stderr -count=8 'msg="invalid config"'
-[windows] stderr -count=7 'msg="invalid config"'
+[!windows] stderr -count=9 'msg="invalid config"'
+[windows] stderr -count=8 'msg="invalid config"'
 ! exists out
+
+# Even where a flag replaces the value.
+exits 2 gge backup --config problems.yaml --parallel 1
+stderr 'problem="parallel must be at least 1, got 0"'
 
 # So does the cron command.
 exits 2 gge cron --config problems.yaml
@@ -63,6 +68,7 @@ exits 2 gge validate --config nope.yaml
 stderr 'msg="can.t read the config file" err="open '${WORKRE}${SEP}'nope\.yaml: (no such file or directory|The system cannot find the file specified\.)"'
 
 -- problems.yaml --
+parallel: 0
 defaults:
   schedule: "0 3 * *"
 repositories:
