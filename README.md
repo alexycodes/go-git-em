@@ -38,7 +38,7 @@ gge check          # check the backups made so far
 
 ## Configuration
 
-Set each key on a repository, or under `defaults` for all of them, except `parallel`, which goes at the top level. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
+Set each key on a repository, or under `defaults` for all of them, except `ping`, which goes on a repository, and `parallel`, at the top level. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
 
 | Key | Default | |
 |---|---|---|
@@ -50,6 +50,7 @@ Set each key on a repository, or under `defaults` for all of them, except `paral
 | `ssh_key` | ssh's own | Private key for ssh URLs |
 | `test_restore` | `true` | Restore each new snapshot as a test before keeping it. Takes about as long as a clone, within `timeout`, and as much free space as the snapshot while it runs. |
 | `pull_requests` | `false` | Also keep review refs in snapshots: pull requests on GitHub, Gitea and Forgejo (`refs/pull/*`) and Bitbucket Data Center (`refs/pull-requests/*`), and merge requests on GitLab (`refs/merge-requests/*`). They change often, so an active repository then gets a new snapshot on almost every run. The mirror keeps them either way. |
+| `ping` | none | URL to call (`POST`) after each backup that succeeds, whether or not anything changed, so that a monitoring service such as Healthchecks or Uptime Kuma 2 can alert you when the calls stop. Check that the first call arrives: Healthchecks also answers 200 to a URL it doesn't know. A failed or redirected call only logs a warning, which hides all but the URL's host. |
 | `parallel` | `4` | How many repositories to back up or check at once. Top level only. |
 
 Commands:
@@ -71,13 +72,14 @@ Flags go after the command, and `gge <command> -h` lists them:
 | `--schedule` | | | ✓ | | | The `--input` repository's `schedule` |
 | `--retention` | | ✓ | ✓ | | | The `--input` repository's `retention` |
 | `--ssh-key` | | ✓ | ✓ | | | Default `ssh_key` |
+| `--ping` | | ✓ | ✓ | | | The `--input` repository's `ping` |
 | `--parallel` | `4` | ✓ | ✓ | ✓ | | Repositories at once. Wins over the config file's `parallel`. |
 | `--run-on-start` | `true` | | ✓ | | | Back up everything at startup |
 | `--full` | | | | ✓ | | Also restore every snapshot as a test |
 | `--log-level` | `info` | ✓ | ✓ | ✓ | ✓ | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | ✓ | ✓ | ✓ | ✓ | `text` or `json` |
 
-Every flag can also be set with an environment variable: `GGE_` and the flag's name, such as `GGE_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GGE_SCHEDULE`, `GGE_RETENTION`, `GGE_SSH_KEY` and `GGE_PARALLEL`, to print the values the other commands would use.
+Every flag can also be set with an environment variable: `GGE_` and the flag's name, such as `GGE_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GGE_SCHEDULE`, `GGE_RETENTION`, `GGE_SSH_KEY`, `GGE_PING` and `GGE_PARALLEL`, to print the values the other commands would use.
 
 ## Backups
 
@@ -104,7 +106,7 @@ git clone backups/my-project/snapshots/20261101T030000.000Z.bundle my-project
 
 - `gge backup` exits 1 if anything wasn't backed up. Use it from your system's cron, a systemd timer or a Kubernetes CronJob.
 - `gge check` exits 1 if anything is damaged, or wasn't checked: unreadable, missing, interrupted, or locked by another go-git-em.
-- `gge cron` runs until it's stopped, then exits 0. A failed backup is logged and tried again when it's next due.
+- `gge cron` runs until it's stopped, then exits 0. A failed backup is logged and tried again when it's next due: set `ping` to be alerted when a repository's backups stop working.
 - Exit code 2 means a usage or configuration error, or git is missing or too old.
 - Logs go to stderr, one line per backup or check.
 - Ctrl-C or SIGTERM (on Windows, closing the console too) stops the backups in progress. The snapshots already written stay.

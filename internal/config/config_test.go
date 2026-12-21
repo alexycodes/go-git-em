@@ -79,6 +79,7 @@ repositories:
     output: ./backups/other
     timeout: 10m
     ssh_key: ./other_key
+    ping: https://ping.example.com/other
 `, 0o644)
 
 	f, err := Load(path)
@@ -90,7 +91,7 @@ repositories:
 		Defaults: Settings{Schedule: "0 0 * * *", Retention: new(30), Timeout: new(90 * time.Minute), SSHKey: "~/.ssh/id_ed25519", TestRestore: new(false), PullRequests: new(true)},
 		Repositories: []Repo{
 			{Input: "https://example.com/project.git", Output: "./backups/project", Schedule: "0 * * * *", Retention: new(0), TestRestore: new(true), PullRequests: new(false)},
-			{Input: "git@example.com:other.git", Output: "./backups/other", Timeout: new(10 * time.Minute), SSHKey: "./other_key"},
+			{Input: "git@example.com:other.git", Output: "./backups/other", Timeout: new(10 * time.Minute), SSHKey: "./other_key", Ping: "https://ping.example.com/other"},
 		},
 		Path: path,
 	}
@@ -140,6 +141,7 @@ func TestLoadErrors(t *testing.T) {
 			name: "unknown keys everywhere, all reported",
 			content: `defaults:
   retension: 5
+  ping: https://ping.example.com/all # for one repository, not every one
 repositories:
   - input: a
     output: b
@@ -149,9 +151,10 @@ verbose: true
 `,
 			want: []string{
 				`line 2: unknown key "retension"`,
-				`line 6: unknown key "shedule"`,
-				`line 7: unknown key "parallel"`,
-				`line 8: unknown key "verbose"`,
+				`line 3: unknown key "ping"`,
+				`line 7: unknown key "shedule"`,
+				`line 8: unknown key "parallel"`,
+				`line 9: unknown key "verbose"`,
 			},
 		},
 		{
@@ -496,6 +499,23 @@ func TestResolveSSHKeyProblems(t *testing.T) {
 	}
 }
 
+func TestResolveSSHKeyInsideAFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports a path inside a file as one that doesn't exist")
+	}
+	dir := t.TempDir()
+	writeFile(t, dir, "key", "key", 0o600)
+	f := &File{Path: filepath.Join(dir, "cfg.yaml"), Repositories: []Repo{{Input: "git@example.com:a.git", Output: "a", SSHKey: "key/inside"}}}
+	_, err := Resolve(f, Options{WorkDir: dir})
+	want := []string{"repository 1 (git@example.com:a.git): ssh_key: stat " + filepath.Join(dir, "key", "inside") + ": not a directory"}
+	if got := problems(t, err); !slices.Equal(got, want) {
+		t.Errorf("problems = %q, want %q", got, want)
+	}
+	if err.Error() != want[0] { // a single problem isn't counted
+		t.Errorf("Error() = %q, want %q", err, want[0])
+	}
+}
+
 func TestResolveUnusedDefaultKey(t *testing.T) {
 	// Every repository has its own key, so a missing default key doesn't matter.
 	dir := t.TempDir()
@@ -606,6 +626,55 @@ func TestResolveParallel(t *testing.T) {
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("parallel %d: problems = %q, want %q", parallel, got, want)
+		}
+	}
+}
+
+func TestResolvePing(t *testing.T) {
+	resolve := func(ping string) ([]Repository, error) {
+		return Resolve(&File{
+			Path:         abs("/etc/go-git-em/cfg.yaml"),
+			Repositories: []Repo{{Input: "https://example.com/a.git", Output: "a", Ping: ping}, {Input: "https://example.com/b.git", Output: "b"}},
+		}, Options{WorkDir: abs("/work")})
+	}
+	for _, ping := range []string{
+		"", // not set
+		"https://ping.example.com/token",
+		"HTTP://user:secret@127.0.0.1:8080/push/token?status=up&msg=OK",
+		"http://[::1]",
+	} {
+		got, err := resolve(ping)
+		if err != nil {
+			t.Errorf("ping %q: %v", ping, err)
+			continue
+		}
+		// As written, and only on the repository that sets it.
+		if got[0].Ping != ping || got[1].Ping != "" {
+			t.Errorf("ping %q: got %q, and %q for the other repository", ping, got[0].Ping, got[1].Ping)
+		}
+	}
+	for _, ping := range []string{
+		"token",
+		"ping.example.com/token",
+		"/ping/token",
+		"//ping.example.com/token",
+		"ftp://ping.example.com/token",
+		"mailto:token@example.com",
+		"https:token",
+		"https:///token",
+		"https://:443/token",
+		"https://ping.example.com/token ",
+		"https://ping.example.com/token?msg=all good",
+		"https://ping.example.com/token\n",    // such as from a file
+		"https://ping.example.com/token%zz",   // url.Parse's errors for the last two
+		"https://user:token/ping.example.com", // quote the part that's wrong
+	} {
+		_, err := resolve(ping)
+		want := []string{"repository 1 (https://example.com/a.git): ping isn't a valid http:// or https:// URL (not shown here, as it can hold a secret)"}
+		if err == nil {
+			t.Errorf("ping %q: no error", ping)
+		} else if got := problems(t, err); !slices.Equal(got, want) {
+			t.Errorf("ping %q: problems = %q, want %q", ping, got, want)
 		}
 	}
 }
@@ -855,6 +924,29 @@ func TestRedact(t *testing.T) {
 	for _, tt := range tests {
 		if got := Redact(tt.input); got != tt.want {
 			t.Errorf("Redact(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
+func TestRedactPing(t *testing.T) {
+	tests := []struct{ ping, want string }{
+		{"", ""},
+		{"https://ping.example.com/token", "https://ping.example.com/xxxxx"},
+		{"http://127.0.0.1:8080/push/token?status=up", "http://127.0.0.1:8080/xxxxx"},
+		{"https://ping.example.com?key=token", "https://ping.example.com/xxxxx"},
+		{"https://ping.example.com#token", "https://ping.example.com/xxxxx"},
+		{"https://me:secret@ping.example.com/token", "https://xxxxx@ping.example.com/xxxxx"},
+		{"https://me:s@cret@ping.example.com", "https://xxxxx@ping.example.com"},
+		// An "@" after the host isn't about a user.
+		{"https://ping.example.com/token@home", "https://ping.example.com/xxxxx"},
+		{"https://ping.example.com?user=token@home", "https://ping.example.com/xxxxx"},
+		// Nothing to hide.
+		{"https://ping.example.com", "https://ping.example.com"},
+		{"https://ping.example.com/", "https://ping.example.com/"},
+	}
+	for _, tt := range tests {
+		if got := RedactPing(tt.ping); got != tt.want {
+			t.Errorf("RedactPing(%q) = %q, want %q", tt.ping, got, tt.want)
 		}
 	}
 }

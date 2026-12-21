@@ -71,6 +71,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	i := slices.IndexFunc(commands, func(c command) bool { return c.name == name })
 	if i < 0 {
 		if strings.HasPrefix(name, "-") {
+			name, _, _ = strings.Cut(name, "=") // the value can be a secret
 			fmt.Fprintf(stderr, "flags go after a command: %s\n", name)
 		} else {
 			fmt.Fprintf(stderr, "unknown command %q\n", name)
@@ -87,7 +88,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitUsage // the flag package has already printed the error and usage
 	}
 	if f.fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "unexpected argument %q\n", f.fs.Arg(0))
+		fmt.Fprintf(stderr, "unexpected argument %q\n", config.Redact(f.fs.Arg(0)))
 		f.fs.Usage()
 		return exitUsage
 	}
@@ -133,6 +134,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		if set["retention"] {
 			opts.Input.Retention = &f.retention
 		}
+		opts.Input.Ping = f.ping
 	}
 	var file *config.File
 	if path, byDefault := configPath(f.config, set); path != "" {
@@ -211,6 +213,7 @@ type flags struct {
 	fs                                      *flag.FlagSet
 	varsOnly                                *flag.FlagSet // set by their variables, but not on the command line
 	config, input, output, schedule, sshKey string
+	ping                                    string
 	retention                               int
 	parallel                                minIntFlag // 0 if not set
 	runOnStart, full                        bool
@@ -248,6 +251,7 @@ func newFlags(cmd command, w io.Writer) *flags {
 	if cmd.name != "check" { // check neither prunes nor connects
 		settings.IntVar(&f.retention, "retention", 0, "snapshots to keep for the --input repository, 0 for all (default: defaults.retention, else all)")
 		settings.StringVar(&f.sshKey, "ssh-key", "", "private key file for ssh inputs; replaces defaults.ssh_key")
+		settings.StringVar(&f.ping, "ping", "", "http or https URL to call after each successful backup of the --input repository")
 	}
 	parallelDefault := fmt.Sprintf(" (default: the config file's parallel, else %d)", config.DefaultParallel)
 	if cmd.name == "check" {
@@ -279,7 +283,7 @@ func configPath(flagValue string, set map[string]bool) (path string, byDefault b
 }
 
 // validateReport is what validate prints: the resolved configuration, as
-// YAML, with credentials in URLs hidden.
+// YAML, with credentials in URLs and the secret part of ping URLs hidden.
 type validateReport struct {
 	Git          string              `yaml:"git"`
 	Config       string              `yaml:"config,omitempty"`
@@ -287,11 +291,12 @@ type validateReport struct {
 	Repositories []config.Repository `yaml:"repositories"`
 }
 
-// printReport prints report to w, with credentials hidden.
+// printReport prints report to w, with credentials and ping URLs hidden.
 func printReport(ctx context.Context, logger *slog.Logger, w io.Writer, report validateReport) int {
 	report.Repositories = slices.Clone(report.Repositories)
 	for i := range report.Repositories {
 		report.Repositories[i].Input = config.Redact(report.Repositories[i].Input)
+		report.Repositories[i].Ping = config.RedactPing(report.Repositories[i].Ping)
 	}
 	var out bytes.Buffer
 	enc := yaml.NewEncoder(&out)
@@ -401,13 +406,13 @@ func setFromEnv(fs *flag.FlagSet, getenv func(string) string) error {
 }
 
 // checkFlagCombinations checks that --input and --output come together, and
-// that --schedule and --retention come with them.
+// that --schedule, --retention and --ping come with them.
 func checkFlagCombinations(f *flags, set map[string]bool) error {
 	var errs []error
 	if set["input"] && !set["output"] {
 		errs = append(errs, errors.New("--input needs --output"))
 	}
-	for _, name := range []string{"output", "schedule", "retention"} {
+	for _, name := range []string{"output", "schedule", "retention", "ping"} {
 		if set[name] && !set["input"] {
 			errs = append(errs, fmt.Errorf("%s needs --input: it applies only to the --input repository", f.label(name)))
 		}

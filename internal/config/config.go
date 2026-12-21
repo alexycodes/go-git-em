@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,8 +62,11 @@ type Settings struct {
 
 // Repo is one repository as written in the file, or as given with --input.
 type Repo struct {
-	Input    string `yaml:"input"`
-	Output   string `yaml:"output"`
+	Input  string `yaml:"input"`
+	Output string `yaml:"output"`
+	// Ping isn't in Settings: with one URL in defaults, a healthy repository's
+	// pings would hide a failing one.
+	Ping     string `yaml:"ping"`
 	Settings `yaml:",inline"`
 }
 
@@ -76,6 +80,7 @@ type Repository struct {
 	SSHKey       string        `yaml:"ssh_key,omitempty"`  // absolute, or "" to leave it to OpenSSH
 	TestRestore  bool          `yaml:"test_restore"`       // restore each new snapshot before keeping it; on by default
 	PullRequests bool          `yaml:"pull_requests"`      // keep the forges' review refs in snapshots; off by default
+	Ping         string        `yaml:"ping,omitempty"`     // URL to call after each successful backup, or "": a secret, see RedactPing
 }
 
 // Options are the values from flags and environment variables, and what
@@ -212,8 +217,10 @@ func Resolve(f *File, opts Options) ([]Repository, error) {
 			Timeout:      *cmp.Or(s.repo.Timeout, f.Defaults.Timeout, new(DefaultTimeout)),
 			TestRestore:  *cmp.Or(s.repo.TestRestore, f.Defaults.TestRestore, new(true)),
 			PullRequests: *cmp.Or(s.repo.PullRequests, f.Defaults.PullRequests, new(false)),
+			Ping:         s.repo.Ping,
 		}
 		r.checkSettings(s.label, s.repo.Settings)
+		r.checkPing(s.label, s.repo.Ping)
 		if repo.Schedule == "" && opts.Cron {
 			r.addf("%s: no schedule: the cron command needs one, on the repository or in defaults (the backup command runs without)", s.label)
 		}
@@ -374,6 +381,19 @@ func (r *resolver) checkSettings(label string, s Settings) {
 	}
 }
 
+// checkPing checks that ping, if set, is an absolute http or https URL.
+func (r *resolver) checkPing(label, ping string) {
+	if ping == "" {
+		return
+	}
+	u, err := url.Parse(ping)
+	// url.Parse accepts a space, which would go out as is and break the request.
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" || strings.Contains(ping, " ") {
+		// Without err, which can quote a part of the URL.
+		r.addf("%s: ping isn't a valid http:// or https:// URL (not shown here, as it can hold a secret)", label)
+	}
+}
+
 // checkKey checks that key, a resolved ssh_key, is a readable regular file
 // whose permissions OpenSSH accepts (see ownedByMe).
 func (r *resolver) checkKey(label, key string) {
@@ -442,6 +462,26 @@ func CredentialReplacements(input string) []string {
 		pairs = append(pairs, password+"@"+host, "xxxxx@"+host)
 	}
 	return pairs
+}
+
+// RedactPing hides everything in a valid ping URL but its scheme and host:
+// anyone who knows the rest can ping.
+func RedactPing(ping string) string {
+	scheme, rest, ok := strings.Cut(ping, "://")
+	if !ok {
+		return "" // not set
+	}
+	host, path := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		host, path = rest[:i], rest[i:]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = "xxxxx" + host[i:]
+	}
+	if path != "" && path != "/" {
+		path = "/xxxxx"
+	}
+	return scheme + "://" + host + path
 }
 
 // splitSecret splits a URL input around its credentials: the whole user part
