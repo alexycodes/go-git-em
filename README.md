@@ -49,6 +49,7 @@ Set each key on a repository, or under `defaults` for all of them. Relative path
 | `timeout` | `30m` | Longest a backup may run, its checks included. `gge check` gives each snapshot, and the mirror, as long. |
 | `ssh_key` | ssh's own | Private key for ssh URLs |
 | `test_restore` | `true` | Restore each new snapshot as a test before keeping it. Takes about as long as a clone, within `timeout`, and as much free space as the snapshot while it runs. |
+| `pull_requests` | `false` | Also keep review refs in snapshots: pull requests on GitHub, Gitea and Forgejo (`refs/pull/*`) and Bitbucket Data Center (`refs/pull-requests/*`), and merge requests on GitLab (`refs/merge-requests/*`). They change often, so an active repository then gets a new snapshot on almost every run. The mirror keeps them either way. |
 
 Commands:
 
@@ -118,7 +119,7 @@ git clone backups/my-project/snapshots/20261101T030000.000Z.bundle my-project
 ## Caveats
 
 - **Git LFS** files aren't backed up, only their pointers. Restore with `GIT_LFS_SKIP_SMUDGE=1 git clone …`.
-- **Pull request refs** (`refs/pull/*` on GitHub) are backed up too, so a busy repository gets a new snapshot on almost every run.
+- **GitLab's CI refs** (`refs/pipelines/*`, `refs/environments/*`) are in snapshots, so a project that runs pipelines or deploys from GitLab gets a new snapshot on almost every run, and its snapshots keep growing.
 - **Not backed up:** submodules (add each one as its own repository), issues, wikis and other project data.
 - **A local repository owned by another user** is refused by git ("dubious ownership"). Run go-git-em as its owner, or add it to git's `safe.directory`.
 - **A broken mirror** fails every run. Damaged data in it fails the runs that write a snapshot, and the error usually says so. With `test_restore: false`, some damage reaches the snapshots unnoticed. Either way, delete `<output>/mirror.git`, and the next run clones it again.

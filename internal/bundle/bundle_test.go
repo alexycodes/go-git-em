@@ -28,7 +28,7 @@ func TestCreateHeadsVerify(t *testing.T) {
 	repo := mirrorOf(t, git)
 	path := filepath.Join(t.TempDir(), "snapshot.bundle")
 
-	if err := Create(t.Context(), git, repo, path); err != nil {
+	if err := Create(t.Context(), git, repo, path, nil); err != nil {
 		t.Fatal(err)
 	}
 	heads, err := Heads(t.Context(), git, repo, path)
@@ -40,6 +40,42 @@ func TestCreateHeadsVerify(t *testing.T) {
 	}
 	if err := Verify(t.Context(), git, repo, path); err != nil {
 		t.Errorf("Verify: %v", err)
+	}
+}
+
+// Create leaves out every ref under an exclude prefix, at any depth, and no
+// other: not a longer name, nor one with the prefix further in. HEAD stays,
+// even when it points at an excluded ref.
+func TestCreateExclude(t *testing.T) {
+	git := gittest.Runner(t)
+	repo := mirrorOf(t, git)
+	feature := gittest.Git(t, git, repo, "rev-parse", "refs/heads/feature")
+	excluded := []string{"refs/pull/1/head", "refs/pull/1/merge", "refs/merge-requests/1/head"}
+	kept := []string{"refs/pulls/1", "refs/heads/pull/1", "refs/tags/merge-requests/1", "refs/notes/refs/pull/1"}
+	for _, ref := range append(slices.Clone(excluded), kept...) {
+		gittest.Git(t, git, repo, "update-ref", ref, feature)
+	}
+	gittest.Git(t, git, repo, "symbolic-ref", "HEAD", "refs/pull/1/head")
+	want := slices.DeleteFunc(gittest.Refs(t, git, repo), func(line string) bool {
+		return slices.Contains(excluded, strings.Fields(line)[1])
+	})
+	if !slices.Contains(want, feature+" HEAD") {
+		t.Fatalf("the repository's HEAD isn't refs/pull/1/head's commit:\n%q", want)
+	}
+
+	path := filepath.Join(t.TempDir(), "snapshot.bundle")
+	if err := Create(t.Context(), git, repo, path, []string{"refs/pull/", "refs/merge-requests/"}); err != nil {
+		t.Fatal(err)
+	}
+	heads, err := Heads(t.Context(), git, repo, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(heads, want) {
+		t.Errorf("Heads =\n%q\nwant\n%q", heads, want)
+	}
+	if err := Restore(t.Context(), git, path, filepath.Join(t.TempDir(), "restored.git")); err != nil {
+		t.Errorf("Restore: %v", err)
 	}
 }
 
@@ -69,7 +105,7 @@ func TestVerifyCatchesDamage(t *testing.T) {
 	repo := mirrorOf(t, git)
 	dir := t.TempDir()
 	good := filepath.Join(dir, "good.bundle")
-	if err := Create(t.Context(), git, repo, good); err != nil {
+	if err := Create(t.Context(), git, repo, good, nil); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(good)
@@ -105,7 +141,7 @@ func TestCheckFileCancelled(t *testing.T) {
 	git := gittest.Runner(t)
 	repo := mirrorOf(t, git)
 	path := filepath.Join(t.TempDir(), "snapshot.bundle")
-	if err := Create(t.Context(), git, repo, path); err != nil {
+	if err := Create(t.Context(), git, repo, path, nil); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -119,7 +155,7 @@ func TestRestore(t *testing.T) {
 	git := gittest.Runner(t)
 	repo := mirrorOf(t, git)
 	path := filepath.Join(t.TempDir(), "snapshot.bundle")
-	if err := Create(t.Context(), git, repo, path); err != nil {
+	if err := Create(t.Context(), git, repo, path, nil); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "restored.git")
@@ -147,7 +183,7 @@ func TestRestoreIgnoresFsckObjects(t *testing.T) {
 	id := gittest.Git(t, git, repo, "hash-object", "-t", "commit", "-w", "--literally", odd)
 	gittest.Git(t, git, repo, "update-ref", "refs/heads/odd", id)
 	path := filepath.Join(t.TempDir(), "snapshot.bundle")
-	if err := Create(t.Context(), git, repo, path); err != nil {
+	if err := Create(t.Context(), git, repo, path, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -178,7 +214,7 @@ func TestRestoreCatchesDamage(t *testing.T) {
 		t.Fatal(err)
 	}
 	damagedBundle := filepath.Join(dir, "damaged.bundle")
-	if err := Create(t.Context(), git, damaged, damagedBundle); err != nil {
+	if err := Create(t.Context(), git, damaged, damagedBundle, nil); err != nil {
 		t.Fatal(err)
 	}
 

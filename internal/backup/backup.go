@@ -137,14 +137,20 @@ func (j *Job) Run(ctx context.Context) (Result, error) {
 			log.WarnContext(ctx, "can't read upstream's default branch", "err", err)
 		}
 	}
-	refs, err := m.Fingerprint(ctx)
+	all, err := m.Fingerprint(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("read the mirror's refs: %w", err)
 	}
+	exclude := j.excluded()
+	refs := without(all, exclude)
 	if len(refs) == 0 {
 		// No retention either: when upstream has lost everything, the
 		// snapshots are all that's left of it.
-		log.WarnContext(ctx, "upstream has no refs: no snapshot")
+		if len(all) == 0 {
+			log.WarnContext(ctx, "upstream has no refs: no snapshot")
+		} else {
+			log.WarnContext(ctx, "upstream has only pull request refs, and pull_requests is false: no snapshot")
+		}
 		return Result{Status: Empty}, nil
 	}
 
@@ -158,7 +164,7 @@ func (j *Job) Run(ctx context.Context) (Result, error) {
 	if same {
 		res.Status = Unchanged
 	} else {
-		name, err := j.snapshot(ctx, &git, log, m, dir, names, refs)
+		name, err := j.snapshot(ctx, &git, log, m, dir, names, refs, exclude)
 		if name != "" {
 			res = Result{Status: Created, Snapshot: name}
 			names = append(names, name)
@@ -186,6 +192,34 @@ func (j *Job) Run(ctx context.Context) (Result, error) {
 		return res, fmt.Errorf("retention: %w", pruneErr)
 	}
 	return res, nil
+}
+
+// reviewRefs are the prefixes of the forges' review refs: pull requests on
+// GitHub, Gitea and Forgejo, GitLab's merge requests and Bitbucket Data
+// Center's pull requests. They change far more often than the branches, and
+// forges refuse pushes to them, so snapshots leave them out unless
+// pull_requests is true. The mirror keeps them, so changing the setting takes
+// effect at the next run, with nothing to fetch again.
+var reviewRefs = []string{"refs/pull/", "refs/merge-requests/", "refs/pull-requests/"}
+
+// excluded returns the prefixes of the refs that snapshots leave out. The
+// fingerprint and git bundle create must leave out the same refs, or the check
+// that the snapshot holds the fingerprint fails.
+func (j *Job) excluded() []string {
+	if j.Repo.PullRequests {
+		return nil
+	}
+	return reviewRefs
+}
+
+// without returns the fingerprint refs, "objectname refname" lines, but those
+// whose names start with one of the exclude prefixes. HEAD stays, as in the
+// bundle, even if it points at an excluded ref.
+func without(refs, exclude []string) []string {
+	return slices.DeleteFunc(slices.Clone(refs), func(line string) bool {
+		_, name, _ := strings.Cut(line, " ")
+		return slices.ContainsFunc(exclude, func(prefix string) bool { return strings.HasPrefix(name, prefix) })
+	})
 }
 
 // logger returns Log, or a logger that discards.
@@ -240,11 +274,12 @@ func matches(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, repo, pa
 }
 
 // snapshot writes a snapshot of the mirror m into dir, which holds the
-// snapshots names, and returns its file name. It writes to a temporary file
-// first, so that only a complete snapshot that passed its checks gets a
-// snapshot's name. Once the snapshot has its name, snapshot returns it, even
-// with an error.
-func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, m *mirror.Mirror, dir string, names, refs []string) (string, error) {
+// snapshots names, and returns its file name. The snapshot must hold exactly
+// refs: the mirror's, but those under the exclude prefixes. It writes to a
+// temporary file first, so that only a complete snapshot that passed its
+// checks gets a snapshot's name. Once the snapshot has its name, snapshot
+// returns it, even with an error.
+func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, m *mirror.Mirror, dir string, names, refs, exclude []string) (string, error) {
 	now := j.Now
 	if now == nil {
 		now = time.Now
@@ -275,7 +310,7 @@ func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger
 	}
 
 	tmp := filepath.Join(dir, "."+name+".tmp")
-	err := writeSnapshot(ctx, git, m.Path, tmp, refs)
+	err := writeSnapshot(ctx, git, m.Path, tmp, refs, exclude)
 	if err == nil && j.Repo.TestRestore {
 		err = testRestore(ctx, git, log, tmp, filepath.Join(j.Repo.Output, TestRestoreDir))
 	}
@@ -295,8 +330,8 @@ func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger
 	return name, nil
 }
 
-func writeSnapshot(ctx context.Context, git *gitcmd.Runner, repo, path string, refs []string) error {
-	if err := bundle.Create(ctx, git, repo, path); err != nil {
+func writeSnapshot(ctx context.Context, git *gitcmd.Runner, repo, path string, refs, exclude []string) error {
+	if err := bundle.Create(ctx, git, repo, path, exclude); err != nil {
 		return fmt.Errorf("create the snapshot: %w", err)
 	}
 	if err := syncFile(path); err != nil {

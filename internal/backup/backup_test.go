@@ -671,6 +671,158 @@ func TestRunUpstreamEmptied(t *testing.T) {
 	}
 }
 
+// The review refs of each kind of forge, as the tests give them to a source.
+var reviewNames = []string{"refs/pull/1/head", "refs/merge-requests/1/head", "refs/pull-requests/1/from"}
+
+func TestWithout(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef01234567 "
+	var refs, want []string
+	for _, name := range reviewNames {
+		refs = append(refs, id+name)
+	}
+	// Each prefix starts at refs/ and ends with "/".
+	for _, name := range []string{"HEAD", "refs/heads/main", "refs/heads/pull/1", "refs/tags/merge-requests/1", "refs/pulls/1", "refs/pull", "refs/notes/commits", "refs/pipelines/1"} {
+		refs = append(refs, id+name)
+		want = append(want, id+name)
+	}
+	before := slices.Clone(refs)
+	if got := without(refs, reviewRefs); !slices.Equal(got, want) {
+		t.Errorf("without review refs =\n%q\nwant\n%q", got, want)
+	}
+	if !slices.Equal(refs, before) {
+		t.Errorf("without changed its argument:\n%q", refs)
+	}
+	if got := without(refs, nil); !slices.Equal(got, refs) {
+		t.Errorf("without nothing =\n%q\nwant every ref", got)
+	}
+}
+
+// newest restores the newest snapshot with git clone --mirror, and returns
+// the clone.
+func (e *env) newest(t *testing.T) string {
+	t.Helper()
+	names := e.snapshots(t)
+	if len(names) == 0 {
+		t.Fatal("no snapshot")
+	}
+	restored := filepath.Join(t.TempDir(), "restored.git")
+	gittest.Git(t, e.git, "", "clone", "--quiet", "--mirror", filepath.Join(e.job.Repo.Output, SnapshotsDir, names[len(names)-1]), restored)
+	return restored
+}
+
+// offBranch commits msg on top of HEAD in the source, on no branch, and
+// returns the commit.
+func (e *env) offBranch(t *testing.T, msg string) string {
+	t.Helper()
+	return gittest.Git(t, e.git, e.src, "commit-tree", "-p", "HEAD", "-m", msg, "HEAD^{tree}")
+}
+
+// Snapshots leave out the review refs, and the commits only they reach,
+// unless pull_requests is true. Refs that look like them stay. Switching the
+// setting takes a snapshot at the next run, either way.
+func TestRunPullRequests(t *testing.T) {
+	e := newEnv(t)
+	review := e.offBranch(t, "review")
+	for _, name := range reviewNames {
+		gittest.Git(t, e.git, e.src, "update-ref", name, review)
+	}
+	for _, name := range []string{"refs/heads/pull/1", "refs/tags/merge-requests/1", "refs/pipelines/1"} {
+		gittest.Git(t, e.git, e.src, "update-ref", name, "HEAD")
+	}
+	gittest.Git(t, e.git, e.src, "notes", "add", "--message", "a note", "HEAD")
+
+	// check checks the newest snapshot against the source.
+	check := func(pullRequests bool) {
+		t.Helper()
+		var want, missing []string
+		for _, ref := range gittest.Refs(t, e.git, e.src) {
+			if pullRequests || !slices.Contains(reviewNames, strings.Fields(ref)[1]) {
+				want = append(want, ref)
+			} else {
+				missing = append(missing, strings.Fields(ref)[0])
+			}
+		}
+		restored := e.newest(t)
+		if got := gittest.Refs(t, e.git, restored); !slices.Equal(got, want) {
+			t.Errorf("pull_requests %v: the snapshot restores\n%q\nwant\n%q", pullRequests, got, want)
+		}
+		for _, id := range missing {
+			if _, err := e.git.Run(t.Context(), restored, "cat-file", "-e", id); err == nil {
+				t.Errorf("pull_requests %v: the snapshot holds %s, which only review refs reach", pullRequests, id)
+			}
+		}
+	}
+
+	e.run(t, Created)
+	check(false)
+	gittest.Git(t, e.git, e.src, "update-ref", "refs/pull/1/head", e.offBranch(t, "review, updated"))
+	e.run(t, Unchanged)
+
+	e.job.Repo.PullRequests = true
+	e.run(t, Created)
+	check(true)
+	e.run(t, Unchanged)
+	gittest.Git(t, e.git, e.src, "update-ref", "refs/merge-requests/1/head", e.offBranch(t, "review, commented"))
+	e.run(t, Created)
+	check(true)
+
+	e.job.Repo.PullRequests = false
+	e.run(t, Created)
+	check(false)
+	e.run(t, Unchanged)
+}
+
+// An upstream left with only review refs has nothing to snapshot unless
+// pull_requests is true. As with no refs at all, the run prunes nothing, and
+// its warning says why.
+func TestRunOnlyReviewRefs(t *testing.T) {
+	e := newEnv(t)
+	e.run(t, Created)
+	e.change(t)
+	e.run(t, Created)
+	before := e.dirNames(t)
+	for _, name := range reviewNames {
+		gittest.Git(t, e.git, e.src, "update-ref", name, e.offBranch(t, name))
+	}
+	for _, ref := range gittest.Refs(t, e.git, e.src) {
+		if name := strings.Fields(ref)[1]; name != "HEAD" && !slices.Contains(reviewNames, name) {
+			gittest.Git(t, e.git, e.src, "update-ref", "-d", name)
+		}
+	}
+
+	e.job.Repo.Retention = 1
+	e.run(t, Empty)
+	if want := `level=WARN msg="upstream has only pull request refs, and pull_requests is false: no snapshot"`; !strings.Contains(e.log.String(), want) {
+		t.Errorf("logs lack %q:\n%s", want, e.log)
+	}
+	if strings.Contains(e.log.String(), "upstream has no refs") {
+		t.Errorf("the warning says upstream has no refs:\n%s", e.log)
+	}
+	if got := e.dirNames(t); !slices.Equal(got, before) {
+		t.Errorf("snapshots directory = %q, want %q", got, before)
+	}
+
+	e.job.Repo.PullRequests = true
+	e.run(t, Created)
+	if got, want := gittest.Refs(t, e.git, e.newest(t)), gittest.Refs(t, e.git, e.src); !slices.Equal(got, want) {
+		t.Errorf("the snapshot restores\n%q\nwant\n%q", got, want)
+	}
+}
+
+// HEAD stays in a snapshot even when it points at a review ref that the
+// snapshot leaves out, as it stays in the fingerprint, so the two match.
+func TestRunHeadOnReviewRef(t *testing.T) {
+	e := newEnv(t)
+	gittest.Git(t, e.git, e.src, "update-ref", "refs/pull/1/head", "feature")
+	gittest.Git(t, e.git, e.src, "symbolic-ref", "HEAD", "refs/pull/1/head")
+	e.run(t, Created)
+	want := slices.DeleteFunc(gittest.Refs(t, e.git, e.src), func(ref string) bool { return strings.HasSuffix(ref, " refs/pull/1/head") })
+	if got := gittest.Refs(t, e.git, e.newest(t)); !slices.Equal(got, want) {
+		t.Errorf("the snapshot restores\n%q\nwant\n%q", got, want)
+	}
+	e.run(t, Unchanged)
+}
+
 func TestRunUsesSSHKey(t *testing.T) {
 	e := newEnv(t)
 	log := filepath.Join(t.TempDir(), "ssh-command")

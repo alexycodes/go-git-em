@@ -1,0 +1,88 @@
+# Snapshots leave out the forges' review refs unless pull_requests is true:
+# pull requests (GitHub, Gitea, Forgejo), merge requests (GitLab) and
+# Bitbucket Data Center's pull requests. The mirror keeps them.
+exec git init -q src
+exec git -C src commit -q --allow-empty -m one
+exec git -C src tag -a v1 -m 'version 1'
+exec git -C src notes add -m 'a note'
+exec git -C src update-ref refs/pipelines/1 HEAD
+# Named like review refs, but not under refs/pull/ or refs/merge-requests/.
+exec git -C src branch pull/1
+exec git -C src tag merge-requests/1
+# The review refs, on a commit only they reach.
+exec git -C src checkout -q -b review
+exec git -C src commit -q --allow-empty -m 'under review'
+exec git -C src update-ref refs/pull/1/head review
+exec git -C src update-ref refs/merge-requests/1/head review
+exec git -C src update-ref refs/pull-requests/1/from review
+exec git -C src checkout -q main
+exec git -C src branch -q -D review
+
+# want.git: the source without its review refs.
+exec git clone -q --mirror src want.git
+exec git -C want.git update-ref -d refs/pull/1/head
+exec git -C want.git update-ref -d refs/merge-requests/1/head
+exec git -C want.git update-ref -d refs/pull-requests/1/from
+
+# Off by default.
+exec gge validate --config off.yaml
+stdout '^    pull_requests: false$'
+exec gge backup --config off.yaml
+stderr 'result=created'
+refs-equal want.git out latest
+! bundle-has out latest ':/under review'
+restore out latest restored
+exec git -C out/mirror.git for-each-ref refs/pull refs/merge-requests refs/pull-requests
+stdout -count=3 '\srefs/'
+
+# A change to a review ref alone takes no snapshot.
+exec git -C src checkout -q -b review
+exec git -C src commit -q --allow-empty -m 'under review, updated'
+exec git -C src update-ref refs/pull/1/head review
+exec git -C src checkout -q main
+exec git -C src branch -q -D review
+exec gge backup --config off.yaml
+stderr 'result=unchanged'
+snapshots out 1
+
+# Turned on: a snapshot with them, at once, and a new one when one changes.
+exec gge validate --config on.yaml
+stdout '^    pull_requests: true$'
+exec gge backup --config on.yaml
+stderr 'result=created'
+refs-equal src out latest
+bundle-has out latest ':/under review, updated'
+restore out latest restored-on
+exec git -C src update-ref refs/merge-requests/1/head HEAD
+exec gge backup --config on.yaml
+stderr 'result=created'
+refs-equal src out latest
+snapshots out 3
+
+# Turned off again: a snapshot without them, at once.
+exec gge backup --config off.yaml
+stderr 'result=created'
+refs-equal want.git out latest
+! bundle-has out latest ':/under review'
+exec gge backup --config off.yaml
+stderr 'result=unchanged'
+snapshots out 4
+
+# An upstream with only review refs has nothing to back up by default.
+exec git init -q --bare reviews.git
+exec git -C src push -q ../reviews.git main:refs/pull/2/head
+exits 0 gge backup --input reviews.git --output reviews
+stderr 'level=WARN msg="upstream has only pull request refs, and pull_requests is false: no snapshot"'
+stderr 'result=empty'
+snapshots reviews 0
+
+-- off.yaml --
+repositories:
+  - input: ./src
+    output: ./out
+-- on.yaml --
+defaults:
+  pull_requests: true
+repositories:
+  - input: ./src
+    output: ./out
