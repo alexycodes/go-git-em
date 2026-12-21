@@ -1,10 +1,10 @@
-# Each flag can be set with its GOGITEM_ variable. A flag on the command line
+# Each flag can be set with its GGE_ variable. A flag on the command line
 # wins over its variable, and both win over the config file.
 chmod 600 file_key
 chmod 600 env_key
 
-# GOGITEM_CONFIG names the config file, whose settings apply.
-env GOGITEM_CONFIG=cfg.yaml
+# GGE_CONFIG names the config file, whose settings apply.
+env GGE_CONFIG=cfg.yaml
 exits 0 gge validate
 stdout '^config: '${WORKRE}${SEP}'cfg\.yaml$'
 stdout '^parallel: 2$'
@@ -12,12 +12,12 @@ stdout '^    ssh_key: '${WORKRE}${SEP}'file_key$'
 
 # Variables override the config file, even those of flags that gge validate
 # doesn't take.
-env GOGITEM_SSH_KEY=env_key
-env GOGITEM_INPUT=https://example.invalid/b.git
-env GOGITEM_OUTPUT=b
-env GOGITEM_SCHEDULE='0 1 * * *'
-env GOGITEM_RETENTION=5
-env GOGITEM_PARALLEL=3
+env GGE_SSH_KEY=env_key
+env GGE_INPUT=https://example.invalid/b.git
+env GGE_OUTPUT=b
+env GGE_SCHEDULE='0 1 * * *'
+env GGE_RETENTION=5
+env GGE_PARALLEL=3
 exits 0 gge validate
 stdout '^parallel: 3$'
 stdout -count=2 '^    ssh_key: '${WORKRE}${SEP}'env_key$'
@@ -31,30 +31,30 @@ exits 0 gge validate --output c
 stdout '^    output: '${WORKRE}${SEP}'c$'
 
 # The log settings too.
-env GOGITEM_LOG_FORMAT=json
+env GGE_LOG_FORMAT=json
 exits 0 gge validate
 stderr '"msg":"found git"'
 exits 0 gge validate --log-format text
 stderr 'level=INFO msg="found git"'
 
 # An invalid value is reported by its variable's name, with exit code 2...
-env GOGITEM_LOG_FORMAT=xml
-env GOGITEM_RETENTION=many
-env GOGITEM_PARALLEL=0
+env GGE_LOG_FORMAT=xml
+env GGE_RETENTION=many
+env GGE_PARALLEL=0
 exits 2 gge validate
-stderr '^invalid value "xml" for GOGITEM_LOG_FORMAT: must be one of text, json$'
-stderr '^invalid value "many" for GOGITEM_RETENTION: parse error$'
-stderr '^invalid value "0" for GOGITEM_PARALLEL: must be at least 1$'
+stderr '^invalid value "xml" for GGE_LOG_FORMAT: must be one of text, json$'
+stderr '^invalid value "many" for GGE_RETENTION: parse error$'
+stderr '^invalid value "0" for GGE_PARALLEL: must be at least 1$'
 # ...unless a flag replaces it.
-env GOGITEM_RETENTION=
-env GOGITEM_PARALLEL=
+env GGE_RETENTION=
+env GGE_PARALLEL=
 exits 0 gge validate --log-format text
 
 # gge validate ignores the variables whose values it doesn't print, even
 # invalid ones.
-env GOGITEM_LOG_FORMAT=
-env GOGITEM_RUN_ON_START=maybe
-env GOGITEM_FULL=maybe
+env GGE_LOG_FORMAT=
+env GGE_RUN_ON_START=maybe
+env GGE_FULL=maybe
 exits 0 gge validate
 
 # A real backup, where the variables name a key that doesn't exist and keep 1
@@ -62,11 +62,11 @@ exits 0 gge validate
 exec git init -q work
 exec git -C work commit -q --allow-empty -m one
 exec git clone -q --bare work srv/repo.git
-env GOGITEM_CONFIG=
-env GOGITEM_INPUT=$GITSSH/repo.git
-env GOGITEM_OUTPUT=out
-env GOGITEM_SSH_KEY=no_key
-env GOGITEM_RETENTION=1
+env GGE_CONFIG=
+env GGE_INPUT=$GITSSH/repo.git
+env GGE_OUTPUT=out
+env GGE_SSH_KEY=no_key
+env GGE_RETENTION=1
 exits 2 gge backup
 stderr 'ssh_key '${WORKRE}${SEP}'no_key doesn.t exist'
 exits 0 gge backup --ssh-key $SSHKEY --retention 0

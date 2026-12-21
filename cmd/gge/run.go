@@ -39,7 +39,7 @@ var logLevels = map[string]slog.Level{
 }
 
 // envPrefix starts the environment variable of each flag (envName).
-const envPrefix = "GOGITEM_"
+const envPrefix = "GGE_"
 
 // A command is one of go-git-em's commands.
 type command struct{ name, summary string }
@@ -363,12 +363,12 @@ func commandUsage(f *flags, cmd command) {
 	}
 }
 
-// envName returns the environment variable of a flag: "log-level" → "GOGITEM_LOG_LEVEL".
+// envName returns the environment variable of a flag: "log-level" → "GGE_LOG_LEVEL".
 func envName(flagName string) string {
 	return envPrefix + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
 }
 
-// label names a flag in messages: --ssh-key, or GOGITEM_SSH_KEY for a command
+// label names a flag in messages: --ssh-key, or GGE_SSH_KEY for a command
 // that reads only its variable.
 func (f *flags) label(name string) string {
 	if f.varsOnly.Lookup(name) != nil {

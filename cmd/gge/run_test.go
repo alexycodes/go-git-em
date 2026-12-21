@@ -65,7 +65,7 @@ func TestRun(t *testing.T) {
 		{"version takes no argument", []string{"version", "now"}, exitUsage, "", `unexpected argument "now"`},
 		{"command help", []string{"backup", "-h"}, exitOK, "", "Usage of go-git-em backup: back up every repository once, then exit.\n"},
 		{"command help writes two dashes", []string{"cron", "-h"}, exitOK, "", "\n  --run-on-start\n"},
-		{"command help lists the variables", []string{"validate", "-h"}, exitOK, "", "GOGITEM_LOG_LEVEL"},
+		{"command help lists the variables", []string{"validate", "-h"}, exitOK, "", "GGE_LOG_LEVEL"},
 		{"unknown flag", []string{"backup", "-nope"}, exitUsage, "", "flag provided but not defined: -nope"},
 		{"backup ignores schedules", []string{"backup", "--schedule", "0 0 * * *"}, exitUsage, "", "flag provided but not defined: -schedule"},
 		{"only cron backs up at startup", []string{"backup", "--run-on-start=false"}, exitUsage, "", "flag provided but not defined: -run-on-start"},
@@ -74,7 +74,7 @@ func TestRun(t *testing.T) {
 		{"validate has no --retention", []string{"validate", "--retention", "3"}, exitUsage, "", "flag provided but not defined: -retention"},
 		{"validate has no --ssh-key", []string{"validate", "--ssh-key", "key"}, exitUsage, "", "flag provided but not defined: -ssh-key"},
 		{"validate does nothing in parallel", []string{"validate", "--parallel", "2"}, exitUsage, "", "flag provided but not defined: -parallel"},
-		{"validate's help lists the other variables it reads", []string{"validate", "-h"}, exitOK, "", "\nGOGITEM_PARALLEL, GOGITEM_RETENTION, GOGITEM_SCHEDULE, GOGITEM_SSH_KEY.\n"},
+		{"validate's help lists the other variables it reads", []string{"validate", "-h"}, exitOK, "", "\nGGE_PARALLEL, GGE_RETENTION, GGE_SCHEDULE, GGE_SSH_KEY.\n"},
 		{"help says where parallel's default comes from", []string{"cron", "-h"}, exitOK, "", "running at once (default: the config file's parallel, else 4)\n"},
 		{"help lists check", []string{"-h"}, exitOK, "", "\n  check     check the snapshots and mirrors already backed up"},
 		{"check has --full", []string{"check", "-h"}, exitOK, "", "\n  --full\n"},
@@ -125,72 +125,72 @@ func TestRunEnv(t *testing.T) {
 		{
 			name:       "a variable sets a flag",
 			args:       aRepo(t),
-			env:        map[string]string{"GOGITEM_LOG_FORMAT": "json"},
+			env:        map[string]string{"GGE_LOG_FORMAT": "json"},
 			wantCode:   exitFail,
 			wantStderr: `"msg":"found git"`,
 		},
 		{
 			name:       "the command line wins, so a bad variable doesn't matter",
 			args:       append(aRepo(t), "--log-format", "text"),
-			env:        map[string]string{"GOGITEM_LOG_FORMAT": "xml"},
+			env:        map[string]string{"GGE_LOG_FORMAT": "xml"},
 			wantCode:   exitFail,
 			wantStderr: `level=INFO msg="found git"`,
 		},
 		{
 			name:       "a repository from variables alone",
 			args:       []string{"backup"},
-			env:        map[string]string{"GOGITEM_INPUT": filepath.Join(dir, "src"), "GOGITEM_OUTPUT": filepath.Join(dir, "out")},
+			env:        map[string]string{"GGE_INPUT": filepath.Join(dir, "src"), "GGE_OUTPUT": filepath.Join(dir, "out")},
 			wantCode:   exitFail,
 			wantStderr: "msg=backup output=" + filepath.Join(dir, "out"),
 		},
 		{
 			name:       "an empty variable isn't set",
 			args:       aRepo(t),
-			env:        map[string]string{"GOGITEM_LOG_FORMAT": ""},
+			env:        map[string]string{"GGE_LOG_FORMAT": ""},
 			wantCode:   exitFail,
 			wantStderr: `level=INFO msg="found git"`,
 		},
 		{
 			name:       "a command ignores the variables of flags it doesn't take",
 			args:       aRepo(t),
-			env:        map[string]string{"GOGITEM_SCHEDULE": "bad", "GOGITEM_RUN_ON_START": "maybe"},
+			env:        map[string]string{"GGE_SCHEDULE": "bad", "GGE_RUN_ON_START": "maybe"},
 			wantCode:   exitFail,
 			wantStderr: "result=failed",
 		},
 		{
 			name:       "version ignores the variables",
 			args:       []string{"version"},
-			env:        map[string]string{"GOGITEM_RETENTION": "many"},
+			env:        map[string]string{"GGE_RETENTION": "many"},
 			wantCode:   exitOK,
 			wantStderr: "",
 		},
 		{
 			name:       "invalid values are reported by variable",
 			args:       aDaemon(t),
-			env:        map[string]string{"GOGITEM_PARALLEL": "0", "GOGITEM_RUN_ON_START": "maybe"},
+			env:        map[string]string{"GGE_PARALLEL": "0", "GGE_RUN_ON_START": "maybe"},
 			wantCode:   exitUsage,
-			wantStderr: "invalid value \"0\" for GOGITEM_PARALLEL: must be at least 1\ninvalid value \"maybe\" for GOGITEM_RUN_ON_START: parse error\n",
+			wantStderr: "invalid value \"0\" for GGE_PARALLEL: must be at least 1\ninvalid value \"maybe\" for GGE_RUN_ON_START: parse error\n",
 		},
 		{
 			name:       "flag combinations count variables",
 			args:       []string{"backup"},
-			env:        map[string]string{"GOGITEM_OUTPUT": "out"},
+			env:        map[string]string{"GGE_OUTPUT": "out"},
 			wantCode:   exitUsage,
 			wantStderr: "--output needs --input",
 		},
 		{
 			name:       "validate names the variables of flags it doesn't take",
 			args:       []string{"validate"},
-			env:        map[string]string{"GOGITEM_OUTPUT": "out", "GOGITEM_SCHEDULE": "0 0 * * *"},
+			env:        map[string]string{"GGE_OUTPUT": "out", "GGE_SCHEDULE": "0 0 * * *"},
 			wantCode:   exitUsage,
-			wantStderr: "--output needs --input: it applies only to the --input repository\nGOGITEM_SCHEDULE needs --input: it applies only to the --input repository\n",
+			wantStderr: "--output needs --input: it applies only to the --input repository\nGGE_SCHEDULE needs --input: it applies only to the --input repository\n",
 		},
 		{
-			name:       "validate names GOGITEM_SSH_KEY in problems with the key",
+			name:       "validate names GGE_SSH_KEY in problems with the key",
 			args:       []string{"validate", "--input", "git@example.com:a.git", "--output", "out"},
-			env:        map[string]string{"GOGITEM_SSH_KEY": "no_key"},
+			env:        map[string]string{"GGE_SSH_KEY": "no_key"},
 			wantCode:   exitUsage,
-			wantStderr: `problem="GOGITEM_SSH_KEY: ssh_key `,
+			wantStderr: `problem="GGE_SSH_KEY: ssh_key `,
 		},
 		{
 			name:       "a command that takes --ssh-key names the flag",
@@ -201,9 +201,9 @@ func TestRunEnv(t *testing.T) {
 		{
 			name:       "validate reports their invalid values",
 			args:       []string{"validate"},
-			env:        map[string]string{"GOGITEM_LOG_LEVEL": "loud", "GOGITEM_PARALLEL": "0"},
+			env:        map[string]string{"GGE_LOG_LEVEL": "loud", "GGE_PARALLEL": "0"},
 			wantCode:   exitUsage,
-			wantStderr: "for GOGITEM_LOG_LEVEL: must be one of debug, info, warn, error\ninvalid value \"0\" for GOGITEM_PARALLEL: must be at least 1\n",
+			wantStderr: "for GGE_LOG_LEVEL: must be one of debug, info, warn, error\ninvalid value \"0\" for GGE_PARALLEL: must be at least 1\n",
 		},
 	}
 	for _, tt := range tests {
@@ -240,7 +240,7 @@ repositories:
 	}
 
 	args := []string{"validate", "--config", cfg, "--input", "src", "--output", "out"}
-	env := map[string]string{"GOGITEM_SCHEDULE": "0 1 * * *", "GOGITEM_RETENTION": "0", "GOGITEM_SSH_KEY": key, "GOGITEM_PARALLEL": "3"}
+	env := map[string]string{"GGE_SCHEDULE": "0 1 * * *", "GGE_RETENTION": "0", "GGE_SSH_KEY": key, "GGE_PARALLEL": "3"}
 	code, stdout, stderr := runWith(t, args, env)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want %d; stderr:\n%s", code, exitOK, stderr)
@@ -260,7 +260,7 @@ repositories:
 	}
 	want := []config.Repository{
 		{Input: "https://example.com/a.git", Output: filepath.Join(dir, "a"), Schedule: "0 0 * * *", Retention: 10, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true},
-		// GOGITEM_RETENTION=0 wins over defaults.retention.
+		// GGE_RETENTION=0 wins over defaults.retention.
 		{Input: filepath.Join(wd, "src"), Output: filepath.Join(wd, "out"), Schedule: "0 1 * * *", Retention: 0, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true},
 	}
 	if !reflect.DeepEqual(report.Repositories, want) {
@@ -409,10 +409,10 @@ func fakeGit(t *testing.T, version string) {
 
 func TestEnvName(t *testing.T) {
 	for flag, want := range map[string]string{
-		"config":       "GOGITEM_CONFIG",
-		"log-level":    "GOGITEM_LOG_LEVEL",
-		"run-on-start": "GOGITEM_RUN_ON_START",
-		"ssh-key":      "GOGITEM_SSH_KEY",
+		"config":       "GGE_CONFIG",
+		"log-level":    "GGE_LOG_LEVEL",
+		"run-on-start": "GGE_RUN_ON_START",
+		"ssh-key":      "GGE_SSH_KEY",
 	} {
 		if got := envName(flag); got != want {
 			t.Errorf("envName(%q) = %q, want %q", flag, got, want)
@@ -428,7 +428,7 @@ func TestSetFromEnv(t *testing.T) {
 	if err := fs.Parse([]string{"-a", "from-flag"}); err != nil {
 		t.Fatal(err)
 	}
-	env := map[string]string{"GOGITEM_A": "from-env", "GOGITEM_B": "from-env", "GOGITEM_N": "7", "GOGITEM_OTHER": "x"}
+	env := map[string]string{"GGE_A": "from-env", "GGE_B": "from-env", "GGE_N": "7", "GGE_OTHER": "x"}
 	if err := setFromEnv(fs, func(k string) string { return env[k] }); err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestSetFromEnv(t *testing.T) {
 // Each command that takes --parallel reads the flag and its variable.
 // TestRunParallel checks what run does with them.
 func TestParallel(t *testing.T) {
-	env := map[string]string{"GOGITEM_PARALLEL": "3"}
+	env := map[string]string{"GGE_PARALLEL": "3"}
 	for _, name := range []string{"backup", "cron", "check"} {
 		f := newFlags(command{name: name}, io.Discard)
 		if err := f.fs.Parse([]string{"--parallel", "2"}); err != nil || f.parallel.value != 2 {
@@ -454,7 +454,7 @@ func TestParallel(t *testing.T) {
 		}
 		f = newFlags(command{name: name}, io.Discard)
 		if err := setFromEnv(f.fs, func(k string) string { return env[k] }); err != nil || f.parallel.value != 3 {
-			t.Errorf("%s with GOGITEM_PARALLEL=3: parallel = %d, %v; want 3", name, f.parallel.value, err)
+			t.Errorf("%s with GGE_PARALLEL=3: parallel = %d, %v; want 3", name, f.parallel.value, err)
 		}
 	}
 }
@@ -518,7 +518,7 @@ exec sleep 60
 				})
 				cancel()
 			}()
-			getenv := func(k string) string { return map[string]string{"GOGITEM_PARALLEL": tt.variable}[k] }
+			getenv := func(k string) string { return map[string]string{"GGE_PARALLEL": tt.variable}[k] }
 			args := append([]string{tt.command, "--config", path, "--log-level", "debug"}, tt.flags...)
 			var logs bytes.Buffer
 			run(ctx, args, getenv, io.Discard, &logs)

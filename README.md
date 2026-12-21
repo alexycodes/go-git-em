@@ -77,7 +77,7 @@ Flags go after the command, and `gge <command> -h` lists them:
 | `--log-level` | `info` | ✓ | ✓ | ✓ | ✓ | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | ✓ | ✓ | ✓ | ✓ | `text` or `json` |
 
-Every flag can also be set with an environment variable: `GOGITEM_` and the flag's name, such as `GOGITEM_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GOGITEM_SCHEDULE`, `GOGITEM_RETENTION`, `GOGITEM_SSH_KEY` and `GOGITEM_PARALLEL`, to print the values the other commands would use.
+Every flag can also be set with an environment variable: `GGE_` and the flag's name, such as `GGE_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GGE_SCHEDULE`, `GGE_RETENTION`, `GGE_SSH_KEY` and `GGE_PARALLEL`, to print the values the other commands would use.
 
 ## Backups
 
