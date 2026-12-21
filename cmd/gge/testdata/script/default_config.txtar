@@ -1,22 +1,22 @@
-# Without --config, GOGITEM_CONFIG or --input, go-git-em reads go-git-em.yaml
+# Without --config, GGE_CONFIG or --input, go-git-em reads go-git-em.yaml
 # in the current directory, and logs its path.
 exits 0 gge validate
 stderr 'level=INFO msg="using the config file in the current directory" config='${WORKRE}${SEP}'go-git-em\.yaml$'
 stdout '^config: '${WORKRE}${SEP}'go-git-em\.yaml$'
 stdout '^  - input: https://example\.invalid/default\.git$'
 
-# --config and GOGITEM_CONFIG win over it.
+# --config and GGE_CONFIG win over it.
 exits 0 gge validate --config other.yaml
 stdout '^config: '${WORKRE}${SEP}'other\.yaml$'
 ! stdout 'default\.git'
 ! stderr 'using the config file'
-env GOGITEM_CONFIG=other.yaml
+env GGE_CONFIG=other.yaml
 exits 0 gge validate
 stdout '^config: '${WORKRE}${SEP}'other\.yaml$'
 ! stdout 'default\.git'
 
 # Empty, either one counts as unset.
-env GOGITEM_CONFIG=
+env GGE_CONFIG=
 exits 0 gge validate --config=
 stdout '^config: '${WORKRE}${SEP}'go-git-em\.yaml$'
 

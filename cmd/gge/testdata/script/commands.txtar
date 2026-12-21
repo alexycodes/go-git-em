@@ -23,11 +23,11 @@ stderr '^  --config string$'
 exits 0 gge cron -h
 stderr '^  --schedule string$'
 stderr '^  --run-on-start$'
-stderr 'GOGITEM_LOG_LEVEL'
-! stderr 'GOGITEM_SCHEDULE'
+stderr 'GGE_LOG_LEVEL'
+! stderr 'GGE_SCHEDULE'
 exits 0 gge validate -h
 ! stderr '^  --schedule'
-stderr 'GOGITEM_SCHEDULE'
+stderr 'GGE_SCHEDULE'
 
 # Each command takes only its own flags.
 exits 2 gge backup --schedule '0 0 * * *'
