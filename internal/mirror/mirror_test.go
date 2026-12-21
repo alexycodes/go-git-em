@@ -1,6 +1,7 @@
 package mirror
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -402,6 +403,65 @@ func TestVerify(t *testing.T) {
 				t.Errorf("damaged pack: Verify = %v, want git's exit status", err)
 			}
 		})
+	}
+}
+
+// Stopped, Verify gives up between loose objects, not only in git.
+func TestVerifyCancelled(t *testing.T) {
+	git, src, _ := setup(t)
+	m := &Mirror{Path: filepath.Join(src, ".git"), Git: git} // only loose objects
+	if err := m.Verify(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := m.Verify(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Verify = %v, want context.Canceled", err)
+	}
+}
+
+// A loose object that can't be read isn't a damaged one, which would tell
+// the user to delete the mirror.
+func TestCheckLooseUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	name := strings.Repeat("ab", 20)
+	for what, path := range map[string]string{
+		"gone":            filepath.Join(dir, "gone"),
+		"fails when read": dir,
+	} {
+		if err := checkLoose(path, name); err == nil || errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: checkLoose = %v, want an error other than ErrDamaged", what, err)
+		}
+	}
+}
+
+// When git itself fails, the caller hears of it: it isn't taken for a missing
+// branch or a repository without LFS, and the old URL isn't reported as
+// replaced.
+func TestGitFails(t *testing.T) {
+	git, src, m := setup(t)
+	mustSync(t, m, src)
+	failing := func(command string) *Mirror {
+		return &Mirror{Path: m.Path, Git: gittest.FakeGit(t, git.Env, `if [ "$2 $3" = "`+command+`" ]; then echo "fatal: simulated" >&2; exit 128; fi
+exec "$GIT" "$@"`)}
+	}
+	if _, oldURL, err := failing("remote set-url").Sync(t.Context(), src+"-moved"); gitcmd.ExitCode(err) != 128 || oldURL != "" {
+		t.Errorf("Sync = %q, %v; want no old URL and git's error", oldURL, err)
+	}
+	if err := failing("show-ref --verify").FollowHead(t.Context()); gitcmd.ExitCode(err) != 128 {
+		t.Errorf("FollowHead = %v, want git's error", err)
+	}
+	if lfs, err := failing("rev-parse --verify").UsesLFS(t.Context()); gitcmd.ExitCode(err) != 128 {
+		t.Errorf("UsesLFS = %v, %v; want git's error", lfs, err)
+	}
+}
+
+// Where the mirror should go is inside a file.
+func TestSyncInsideAFile(t *testing.T) {
+	_, src, m := setup(t)
+	m.Path = filepath.Join(src, "README", "mirror.git")
+	if _, _, err := m.Sync(t.Context(), src); err == nil {
+		t.Error("Sync succeeded")
 	}
 }
 
