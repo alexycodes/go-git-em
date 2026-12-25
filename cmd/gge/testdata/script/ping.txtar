@@ -1,0 +1,81 @@
+# A backup without an error calls the repository's ping URL once, whether or
+# not it found a change, and even if upstream is empty. A failed one doesn't.
+exec git init -q src
+exec git -C src commit -q --allow-empty -m one
+exec git init -q --bare empty.git
+expandenv cfg.yaml
+exits 1 gge backup --config cfg.yaml
+stderr 'result=created'
+stderr 'result=empty'
+stderr 'result=failed'
+! stderr 'can.t ping'
+grep -count=1 '^http: ping: POST /ping/src\?token=1 HTTP/1\.1$' servers.log
+grep -count=1 '^http: ping: POST /ping/empty HTTP/1\.1$' servers.log
+! grep '/ping/missing' servers.log
+exits 1 gge backup --config cfg.yaml
+stderr 'result=unchanged'
+grep -count=2 '^http: ping: POST /ping/src\?token=1 HTTP/1\.1$' servers.log
+
+# gge validate and gge check don't ping. validate shows only where pings go.
+exits 0 gge validate --config cfg.yaml
+stdout -count=3 '^    ping: http://127\.0\.0\.1:\d+/xxxxx$'
+! stdout token
+exits 0 gge check --config cfg.yaml
+grep -count=2 '/ping/src' servers.log
+
+# --ping is for the --input repository, and wins over its variable.
+env GGE_INPUT=src
+env GGE_OUTPUT=out-flags
+env GGE_PING=$GITHTTP/ping/variable
+exits 0 gge backup
+grep -count=1 'POST /ping/variable HTTP/1\.1$' servers.log
+exits 0 gge backup --ping $GITHTTP/ping/flag
+grep -count=1 'POST /ping/flag HTTP/1\.1$' servers.log
+grep -count=1 'POST /ping/variable HTTP/1\.1$' servers.log
+
+# A ping that fails is a warning, which doesn't give the URL away: exit 0.
+exits 0 gge backup --ping http://127.0.0.1:1/token
+stderr 'level=INFO msg=backup .* result=unchanged '
+stderr 'level=WARN msg="can.t ping" output='${WORKRE}${SEP}'out-flags input='${WORKRE}${SEP}'src url=http://127\.0\.0\.1:1/xxxxx err='
+! stderr token
+exits 0 gge backup --ping $GITHTTP/no/such/token
+stderr 'msg="can.t ping" .* err="the server answered with status 404"$'
+! stderr token
+
+# Over https, the server's certificate must be valid. SSL_CERT_FILE replaces
+# the system's CAs. The server also speaks HTTP/2, as most services do, which
+# pings leave alone.
+exits 0 gge backup --ping $GITHTTP2/ping/tls
+stderr 'msg="can.t ping" .* err=".*certificate'
+! grep '/ping/tls' servers.log
+env SSL_CERT_FILE=$WORK/ca.pem
+exits 0 gge backup --ping $GITHTTP2/ping/tls
+! stderr 'can.t ping'
+grep -count=1 'POST /ping/tls HTTP/1\.1$' servers.log
+
+# Pings go through the proxy that HTTP_PROXY names.
+env HTTP_PROXY=$GITHTTP
+exits 0 gge backup --ping http://ping.invalid/ping/proxy
+! stderr 'can.t ping'
+grep -count=1 'POST http://ping\.invalid/ping/proxy HTTP/1\.1$' servers.log
+
+# The cron command pings after each run.
+env GGE_PING=$GITHTTP/ping/cron
+env GGE_SCHEDULE='@every 1s'
+exec gge cron &
+waitfor servers.log 30s '(?s)POST /ping/cron HTTP/1\.1\n.*POST /ping/cron HTTP/1\.1\n'
+sigterm
+wait
+stderr 'level=INFO msg=stopped$'
+
+-- cfg.yaml --
+repositories:
+  - input: src
+    output: out
+    ping: $GITHTTP/ping/src?token=1
+  - input: empty.git
+    output: out-empty
+    ping: $GITHTTP/ping/empty
+  - input: missing
+    output: out-missing
+    ping: $GITHTTP/ping/missing

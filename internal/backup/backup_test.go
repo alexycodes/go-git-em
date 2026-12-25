@@ -633,6 +633,11 @@ fi`,
 	exec "$GIT" "$1" bundle create --quiet "$5" refs/heads/main
 fi
 exec "$GIT" "$@"`,
+		// Reports success without writing anything.
+		"no file": `if [ "$2 $3" = "bundle create" ]; then exit 0; fi
+exec "$GIT" "$@"`,
+		"unreadable refs": `if [ "$2 $3" = "bundle list-heads" ]; then echo "fatal: simulated" >&2; exit 128; fi
+exec "$GIT" "$@"`,
 	}
 	for name, script := range scripts {
 		t.Run(name, func(t *testing.T) {
@@ -650,6 +655,115 @@ exec "$GIT" "$@"`,
 			}
 		})
 	}
+}
+
+func TestRunOutputIsAFile(t *testing.T) {
+	e := newEnv(t)
+	if err := os.WriteFile(e.job.Repo.Output, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := e.job.Run(t.Context()); err == nil {
+		t.Errorf("Run = %+v, nil; want an error", res)
+	}
+	if data, err := os.ReadFile(e.job.Repo.Output); err != nil || string(data) != "mine" {
+		t.Errorf("the file at the output holds %q, %v", data, err)
+	}
+}
+
+// A file where the mirror should be is someone else's: the run leaves it alone.
+func TestRunMirrorIsAFile(t *testing.T) {
+	e := newEnv(t)
+	path := filepath.Join(e.job.Repo.Output, MirrorDir)
+	if err := os.Mkdir(e.job.Repo.Output, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := e.job.Run(t.Context()); err == nil {
+		t.Errorf("Run = %+v, nil; want an error", res)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "mine" {
+		t.Errorf("the file at the mirror's path holds %q, %v", data, err)
+	}
+}
+
+// Refs that can't be read fail the run. Taken for an upstream without refs,
+// they would pass as a successful run.
+func TestRunUnreadableRefs(t *testing.T) {
+	e := newEnv(t)
+	e.job.Git = gittest.FakeGit(t, e.git.Env, `if [ "$2 $3" = "show-ref --head" ]; then echo "fatal: simulated" >&2; exit 128; fi
+exec "$GIT" "$@"`)
+	res, err := e.job.Run(t.Context())
+	if err == nil || !strings.HasPrefix(err.Error(), "read the mirror's refs: ") || res.Status != "" {
+		t.Errorf("Run = %+v, %v; want an error about the refs", res, err)
+	}
+}
+
+// Stopped while it reads the newest snapshot, a run doesn't take it for a
+// damaged one, which would add a new snapshot.
+func TestRunStoppedAtNewestSnapshot(t *testing.T) {
+	e := newEnv(t)
+	first := e.run(t, Created).Snapshot
+	reached := filepath.Join(t.TempDir(), "reached")
+	e.job.Git = gittest.FakeGit(t, e.git.Env, `if [ "$2 $3" = "bundle list-heads" ]; then : > '`+reached+`'; exec sleep 60; fi
+exec "$GIT" "$@"`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		defer cancel()
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(reached); err == nil {
+				return
+			}
+		}
+	}()
+	if _, err := e.job.Run(ctx); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "check the newest snapshot: ") {
+		t.Errorf("error = %v, want the cancellation at the newest snapshot", err)
+	}
+	if got := e.dirNames(t); !slices.Equal(got, []string{first}) {
+		t.Errorf("snapshots directory = %q, want only %q", got, first)
+	}
+	if e.log.Len() != 0 {
+		t.Errorf("unexpected warnings:\n%s", e.log)
+	}
+}
+
+// A run that can't delete an old snapshot fails, but deletes the others and
+// reports its new one.
+func TestRunRetentionFails(t *testing.T) {
+	e := newEnv(t)
+	var old []string
+	for range 2 {
+		old = append(old, e.run(t, Created).Snapshot)
+		e.change(t)
+	}
+	// Once the run has listed the snapshots, a directory that isn't empty takes
+	// the oldest one's place: even root can't delete it as a file.
+	stuck := filepath.Join(e.job.Repo.Output, SnapshotsDir, old[0])
+	e.job.Git = gittest.FakeGit(t, e.git.Env, `if [ "$2 $3" = "bundle create" ]; then
+	rm '`+stuck+`' && mkdir '`+stuck+`' && : > '`+stuck+`/file' || exit
+fi
+exec "$GIT" "$@"`)
+	e.job.Repo.Retention = 1
+	res, err := e.job.Run(t.Context())
+	if err == nil || !strings.HasPrefix(err.Error(), "retention: ") || !strings.Contains(err.Error(), old[0]) {
+		t.Errorf("error = %v, want one about retention and %s", err, old[0])
+	}
+	if res.Status != Created || !slices.Equal(res.Pruned, old[1:]) {
+		t.Errorf("Run = %+v, want a new snapshot and %q pruned", res, old[1:])
+	}
+	if got, want := e.dirNames(t), []string{old[0], res.Snapshot}; !slices.Equal(got, want) {
+		t.Errorf("snapshots directory = %q, want %q", got, want)
+	}
+}
+
+// Log is optional: without it, warnings go nowhere.
+func TestRunWithoutLog(t *testing.T) {
+	e := newEnv(t)
+	e.job.Log = nil
+	gittest.Commit(t, e.git, e.src, "lfs", map[string]string{".gitattributes": "*.bin filter=lfs\n"})
+	e.run(t, Created) // warns about LFS
 }
 
 // An upstream that loses every ref prunes nothing: the snapshots are all

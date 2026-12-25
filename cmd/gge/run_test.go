@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,6 +59,7 @@ func TestRun(t *testing.T) {
 		{"help with two dashes", []string{"--help"}, exitOK, "", "\n  cron      back up each repository on its schedule"},
 		{"unknown command", []string{"restore"}, exitUsage, "", "unknown command \"restore\"\nUsage of go-git-em:"},
 		{"flag before the command", []string{"-config", "x.yaml", "backup"}, exitUsage, "", "flags go after a command: -config\n"},
+		{"flag before the command, its value hidden", []string{"--ping=https://ping.example.com/token", "backup"}, exitUsage, "", "flags go after a command: --ping\n"},
 		{"version", []string{"version"}, exitOK, "go-git-em ", ""},
 		{"version flag", []string{"--version"}, exitOK, "go-git-em ", ""},
 		{"version flag with one dash", []string{"-version"}, exitOK, "go-git-em ", ""},
@@ -73,8 +75,9 @@ func TestRun(t *testing.T) {
 		{"validate can't be scheduled", []string{"validate", "--schedule", "0 0 * * *"}, exitUsage, "", "flag provided but not defined: -schedule"},
 		{"validate has no --retention", []string{"validate", "--retention", "3"}, exitUsage, "", "flag provided but not defined: -retention"},
 		{"validate has no --ssh-key", []string{"validate", "--ssh-key", "key"}, exitUsage, "", "flag provided but not defined: -ssh-key"},
+		{"validate has no --ping", []string{"validate", "--ping", "https://ping.example.com/token"}, exitUsage, "", "flag provided but not defined: -ping"},
 		{"validate does nothing in parallel", []string{"validate", "--parallel", "2"}, exitUsage, "", "flag provided but not defined: -parallel"},
-		{"validate's help lists the other variables it reads", []string{"validate", "-h"}, exitOK, "", "\nGGE_PARALLEL, GGE_RETENTION, GGE_SCHEDULE, GGE_SSH_KEY.\n"},
+		{"validate's help lists the other variables it reads", []string{"validate", "-h"}, exitOK, "", "\nGGE_PARALLEL, GGE_PING, GGE_RETENTION, GGE_SCHEDULE, GGE_SSH_KEY.\n"},
 		{"help says where parallel's default comes from", []string{"cron", "-h"}, exitOK, "", "running at once (default: the config file's parallel, else 4)\n"},
 		{"help lists check", []string{"-h"}, exitOK, "", "\n  check     check the snapshots and mirrors already backed up"},
 		{"check has --full", []string{"check", "-h"}, exitOK, "", "\n  --full\n"},
@@ -82,7 +85,9 @@ func TestRun(t *testing.T) {
 		{"check ignores schedules", []string{"check", "--schedule", "0 0 * * *"}, exitUsage, "", "flag provided but not defined: -schedule"},
 		{"check prunes nothing", []string{"check", "--retention", "3"}, exitUsage, "", "flag provided but not defined: -retention"},
 		{"check connects nowhere", []string{"check", "--ssh-key", "key"}, exitUsage, "", "flag provided but not defined: -ssh-key"},
+		{"check pings nothing", []string{"check", "--ping", "https://ping.example.com/token"}, exitUsage, "", "flag provided but not defined: -ping"},
 		{"positional argument", []string{"backup", "now"}, exitUsage, "", `unexpected argument "now"`},
+		{"positional argument with credentials", []string{"backup", "https://me:secret@example.com/a.git"}, exitUsage, "", `unexpected argument "https://xxxxx@example.com/a.git"`},
 		{"bad log level", []string{"backup", "--log-level", "loud"}, exitUsage, "", `invalid value "loud" for flag -log-level: must be one of debug, info, warn, error`},
 		{"bad log format", []string{"backup", "--log-format", "xml"}, exitUsage, "", `invalid value "xml" for flag -log-format: must be one of text, json`},
 		{"parallel 0", []string{"cron", "--parallel", "0"}, exitUsage, "", `invalid value "0" for flag -parallel: must be at least 1`},
@@ -91,10 +96,12 @@ func TestRun(t *testing.T) {
 		{"output without input", []string{"backup", "--output", "out"}, exitUsage, "", "--output needs --input: it applies only to the --input repository\n"},
 		{"schedule without input", []string{"cron", "--schedule", "0 0 * * *"}, exitUsage, "", "--schedule needs --input"},
 		{"retention without input", []string{"backup", "--retention", "3"}, exitUsage, "", "--retention needs --input"},
+		{"ping without input", []string{"cron", "--ping", "https://ping.example.com/token"}, exitUsage, "", "--ping needs --input: it applies only to the --input repository\n"},
 		{"no repositories", []string{"backup"}, exitUsage, "", `level=ERROR msg="invalid config" problem="no repositories to back up`},
 		{"cron needs a schedule", []string{"cron", "--input", "src", "--output", "out"}, exitUsage, "", `problem="--input repository (src): no schedule: the cron command needs one`},
 		{"bad schedule", []string{"cron", "--input", "src", "--output", "out", "--schedule", "* * *"}, exitUsage, "", `schedule \"* * *\": expected exactly 5 fields, found 3`},
 		{"negative retention", append(aRepo(t), "--retention", "-1"), exitUsage, "", "retention must be 0 or more, got -1"},
+		{"bad ping", append(aRepo(t), "--ping", "ping.example.com/token"), exitUsage, "", "): ping isn't a valid http:// or https:// URL"},
 		{"missing config file", []string{"backup", "--config", "testdata/nope.yaml"}, exitUsage, "", `msg="can't read the config file" err="open `},
 		{"flags with one dash", []string{"backup", "-input", "src", "-output", "out", "-retention", "-1"}, exitUsage, "", "retention must be 0 or more, got -1"},
 		{"logs git version", aRepo(t), exitFail, "", `level=INFO msg="found git" version=`},
@@ -227,6 +234,7 @@ defaults:
 repositories:
   - input: https://example.com/a.git
     output: ./a
+    ping: https://me:token@ping.example.com/token
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -240,12 +248,12 @@ repositories:
 	}
 
 	args := []string{"validate", "--config", cfg, "--input", "src", "--output", "out"}
-	env := map[string]string{"GGE_SCHEDULE": "0 1 * * *", "GGE_RETENTION": "0", "GGE_SSH_KEY": key, "GGE_PARALLEL": "3"}
+	env := map[string]string{"GGE_SCHEDULE": "0 1 * * *", "GGE_RETENTION": "0", "GGE_SSH_KEY": key, "GGE_PING": "http://127.0.0.1:1/token?a=token", "GGE_PARALLEL": "3"}
 	code, stdout, stderr := runWith(t, args, env)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want %d; stderr:\n%s", code, exitOK, stderr)
 	}
-	if strings.Contains(stderr, "WARN") {
+	if strings.Contains(stderr, "WARN") { // it doesn't ping either
 		t.Errorf("warnings, with a schedule for every repository:\n%s", stderr)
 	}
 
@@ -259,9 +267,9 @@ repositories:
 		t.Errorf("report = git %q, config %q, parallel %d", report.Git, report.Config, report.Parallel)
 	}
 	want := []config.Repository{
-		{Input: "https://example.com/a.git", Output: filepath.Join(dir, "a"), Schedule: "0 0 * * *", Retention: 10, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true},
+		{Input: "https://example.com/a.git", Output: filepath.Join(dir, "a"), Schedule: "0 0 * * *", Retention: 10, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true, Ping: "https://xxxxx@ping.example.com/xxxxx"},
 		// GGE_RETENTION=0 wins over defaults.retention.
-		{Input: filepath.Join(wd, "src"), Output: filepath.Join(wd, "out"), Schedule: "0 1 * * *", Retention: 0, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true},
+		{Input: filepath.Join(wd, "src"), Output: filepath.Join(wd, "out"), Schedule: "0 1 * * *", Retention: 0, Timeout: 30 * time.Minute, SSHKey: key, TestRestore: true, Ping: "http://127.0.0.1:1/xxxxx"},
 	}
 	if !reflect.DeepEqual(report.Repositories, want) {
 		t.Errorf("repositories =\n%+v\nwant\n%+v", report.Repositories, want)
@@ -298,6 +306,38 @@ func TestRunValidateNoSchedule(t *testing.T) {
 			t.Errorf("%s: %d warnings for the file's repositories and %d for --input, want %d and %d:\n%s", tt.name, f, i, tt.wantFile, tt.wantInput, stderr)
 		}
 	}
+}
+
+// A report that can't be printed, as on a full disk, isn't a success.
+func TestRunValidateUnwritable(t *testing.T) {
+	stdout := writerFunc(func([]byte) (int, error) { return 0, errors.New("no space left on device") })
+	var stderr bytes.Buffer
+	code := run(t.Context(), append([]string{"validate"}, repoFlags(t)...), func(string) string { return "" }, stdout, &stderr)
+	if code != exitFail {
+		t.Errorf("exit code = %d, want %d", code, exitFail)
+	}
+	checkOutput(t, "stderr", stderr.String(), `level=ERROR msg="can't print the report" err="no space left on device"`)
+}
+
+// Relative paths need the current directory, which can be deleted under a
+// process.
+func TestRunNoCurrentDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "gone")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	if err := os.Remove(dir); err != nil {
+		t.Skipf("can't delete the current directory: %v", err) // as on Windows
+	}
+	if wd, err := os.Getwd(); err == nil {
+		t.Skipf("the current directory is still %s", wd)
+	}
+	code, _, stderr := runWith(t, []string{"validate", "--input", "https://example.com/a.git", "--output", "out"}, nil)
+	if code != exitFail {
+		t.Errorf("exit code = %d, want %d", code, exitFail)
+	}
+	checkOutput(t, "stderr", stderr, `level=ERROR msg="can't get the current directory" err=`)
 }
 
 // A go-git-em.yaml that can't be read is reported, not taken for no file.

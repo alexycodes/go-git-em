@@ -43,8 +43,9 @@ func startServers(env *testscript.Env, git string, gitEnv []string) error {
 }
 
 // startHTTP serves smart HTTP with git-http-backend, as $GITHTTP and, with
-// the CA in $WORK/ca.pem, as $GITHTTPS. Under /private/ the servers ask for
-// credentials, and under /hang/ they log the request and never answer.
+// the CA in $WORK/ca.pem, as $GITHTTPS and $GITHTTP2, which also speaks
+// HTTP/2. Under /private/ the servers ask for credentials, under /hang/ they
+// log the request and never answer, and under /ping/ they log it and answer 200.
 func startHTTP(env *testscript.Env, git string, gitEnv []string, root string, logw io.Writer) error {
 	execPath, err := exec.Command(git, "--exec-path").Output()
 	if err != nil {
@@ -69,6 +70,9 @@ func startHTTP(env *testscript.Env, git string, gitEnv []string, root string, lo
 		case <-quit: // Close waits for every request to finish
 		}
 	})
+	mux.HandleFunc("/ping/", func(_ http.ResponseWriter, r *http.Request) {
+		logger.Printf("ping: %s %s %s", r.Method, r.URL, r.Proto)
+	})
 	mux.Handle("/", &cgi.Handler{
 		Path:   backend,
 		Env:    append([]string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}, gitEnv...),
@@ -84,10 +88,15 @@ func startHTTP(env *testscript.Env, git string, gitEnv []string, root string, lo
 	secure := httptest.NewUnstartedServer(mux)
 	secure.Config.ErrorLog = logger
 	secure.StartTLS()
+	http2 := httptest.NewUnstartedServer(mux) // with the same certificate
+	http2.EnableHTTP2 = true
+	http2.Config.ErrorLog = logger
+	http2.StartTLS()
 	env.Defer(func() {
 		close(quit)
 		plain.Close()
 		secure.Close()
+		http2.Close()
 	})
 
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
@@ -96,6 +105,7 @@ func startHTTP(env *testscript.Env, git string, gitEnv []string, root string, lo
 	}
 	env.Setenv("GITHTTP", plain.URL)
 	env.Setenv("GITHTTPS", secure.URL)
+	env.Setenv("GITHTTP2", http2.URL)
 	return nil
 }
 

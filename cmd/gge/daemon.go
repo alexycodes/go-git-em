@@ -15,8 +15,8 @@ import (
 // with runOnStart, at most parallel at a time and in the order they fell due:
 // the config's, for those due together. A repository whose previous backup is
 // still queued or running skips that time. Once ctx is done, it cancels the
-// backups, waits for them, and returns exitOK: being stopped is how a daemon
-// ends.
+// backups and pings, waits for them, and returns exitOK: being stopped is how
+// a daemon ends.
 func runDaemon(ctx context.Context, logger *slog.Logger, repos []config.Repository, parallel int, runOnStart bool, runBackup backupFunc) int {
 	logs := make([]*slog.Logger, len(repos))
 	scheds := make([]schedule.Schedule, len(repos))
@@ -48,13 +48,13 @@ func runDaemon(ctx context.Context, logger *slog.Logger, repos []config.Reposito
 	// a send never blocks Run.
 	queue := make(chan item, len(repos))
 	var startupLeft atomic.Int64 // the backups at startup that haven't ended
-	var wg sync.WaitGroup
+	var wg, pings sync.WaitGroup
 	for range min(parallel, len(repos)) {
 		wg.Go(func() {
 			for it := range queue {
 				state[it.i].Store(running)
-				backupOne(ctx, logs[it.i], repos[it.i], runBackup) // skips it once stopped
-				state[it.i].Store(idle)                            // first: a due time from now on queues it
+				backupOne(ctx, logs[it.i], repos[it.i], runBackup, &pings) // skips it once stopped
+				state[it.i].Store(idle)                                    // first: a due time from now on queues it
 				if it.startup {
 					startupLeft.Add(-1)
 				}
@@ -98,6 +98,7 @@ func runDaemon(ctx context.Context, logger *slog.Logger, repos []config.Reposito
 	logger.InfoContext(ctx, "stopping")
 	close(queue) // Run has returned: nothing more is queued
 	wg.Wait()
+	pings.Wait()
 	return stopped(ctx, logger)
 }
 

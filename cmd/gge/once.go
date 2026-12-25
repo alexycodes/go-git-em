@@ -20,9 +20,11 @@ type backupFunc func(ctx context.Context, repo config.Repository, log *slog.Logg
 // any failures, and returns exitFail if any backup failed, was interrupted, or
 // found its output locked.
 func runOnce(ctx context.Context, logger *slog.Logger, repos []config.Repository, parallel int, runBackup backupFunc) int {
+	var pings sync.WaitGroup
 	count := forEach(repos, parallel, func(repo config.Repository) outcome {
-		return backupOne(ctx, repoLogger(logger, repo), repo, runBackup)
+		return backupOne(ctx, repoLogger(logger, repo), repo, runBackup, &pings)
 	})
+	pings.Wait()
 	if n := count[interrupted]; n > 0 {
 		logger.ErrorContext(ctx, "interrupted", "unfinished", n, "repositories", len(repos))
 	}
@@ -81,8 +83,11 @@ func repoLogger(logger *slog.Logger, repo config.Repository) *slog.Logger {
 	return logger.With("output", repo.Output, "input", repo.Input) // the logger hides credentials
 }
 
-// backupOne runs one backup and logs its result to log, a repoLogger.
-func backupOne(ctx context.Context, log *slog.Logger, repo config.Repository, runBackup backupFunc) outcome {
+// backupOne runs one backup and logs its result to log, a repoLogger. After a
+// success, it calls the repository's ping URL, if any, from pings rather than
+// here, so that a monitoring service that doesn't answer holds up no backup. A
+// failed ping only adds a warning.
+func backupOne(ctx context.Context, log *slog.Logger, repo config.Repository, runBackup backupFunc, pings *sync.WaitGroup) outcome {
 	// Backups still queued at a signal aren't worth an error each: the backup
 	// command's summary counts them, and a daemon is stopping anyway.
 	if ctx.Err() != nil {
@@ -114,5 +119,12 @@ func backupOne(ctx context.Context, log *slog.Logger, repo config.Repository, ru
 		attrs = append(attrs, "err", err)
 	}
 	log.Log(ctx, level, "backup", attrs...)
+	if o == succeeded && repo.Ping != "" {
+		pings.Go(func() {
+			if err := ping(ctx, repo.Ping); err != nil {
+				log.WarnContext(ctx, "can't ping", "url", config.RedactPing(repo.Ping), "err", err)
+			}
+		})
+	}
 	return o
 }

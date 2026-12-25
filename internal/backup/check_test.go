@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -59,6 +60,23 @@ func TestCheckNothingBackedUp(t *testing.T) {
 	}
 	if _, err := os.Stat(e.job.Repo.Output); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("output: %v, want none", err)
+	}
+}
+
+// Snapshots that can't be listed are an error, not an output without any.
+func TestCheckUnlistable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows says that a file read as a directory doesn't exist")
+	}
+	e := newEnv(t)
+	if err := os.Mkdir(e.job.Repo.Output, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.job.Repo.Output, SnapshotsDir), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := e.job.Check(t.Context(), false); err == nil {
+		t.Errorf("Check = %+v, nil; want an error", res)
 	}
 }
 

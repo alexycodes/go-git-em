@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,6 +81,26 @@ func TestToDelete(t *testing.T) {
 	}
 	if toDelete(nil, 2) != nil {
 		t.Errorf("toDelete(nil, 2) isn't nil")
+	}
+}
+
+// A name that can't be removed doesn't keep the others, and one that's already
+// gone is no error.
+func TestRemoveAll(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a", "inside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "c"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := removeAll(dir, []string{"a", "b", "c"})
+	if err == nil || strings.Contains(err.Error(), filepath.Join(dir, "b")) {
+		t.Errorf("error = %v, want one about a only", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "a" {
+		t.Errorf("left %v, %v; want only a", entries, err)
 	}
 }
 

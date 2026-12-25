@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -118,8 +119,9 @@ func TestVerifyCatchesDamage(t *testing.T) {
 		flipped[i] ^= 0xff
 	}
 	damaged := map[string][]byte{
-		"flipped": flipped,
-		"halved":  data[:len(data)/2],
+		"flipped":      flipped,
+		"halved":       data[:len(data)/2],
+		"not a bundle": []byte("hello\n"),
 	}
 	for name, content := range damaged {
 		path := filepath.Join(dir, name+".bundle")
@@ -134,6 +136,12 @@ func TestVerifyCatchesDamage(t *testing.T) {
 		if err := Verify(t.Context(), git, repo, path); err == nil {
 			t.Errorf("%s: Verify accepted a damaged bundle", name)
 		}
+	}
+}
+
+func TestCheckFileMissing(t *testing.T) {
+	if err := CheckFile(t.Context(), filepath.Join(t.TempDir(), "missing.bundle")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("CheckFile = %v, want fs.ErrNotExist", err)
 	}
 }
 
