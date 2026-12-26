@@ -83,6 +83,12 @@ func repoLogger(logger *slog.Logger, repo config.Repository) *slog.Logger {
 	return logger.With("output", repo.Output, "input", repo.Input) // the logger hides credentials
 }
 
+// stoppedBySignal reports whether err is because of the signal that ended ctx.
+// A repository's own timeout, also a context error, isn't.
+func stoppedBySignal(ctx context.Context, err error) bool {
+	return errors.Is(err, context.Canceled) && ctx.Err() != nil
+}
+
 // backupOne runs one backup and logs its result to log, a repoLogger. After a
 // success, it calls the repository's ping URL, if any, from pings rather than
 // here, so that a monitoring service that doesn't answer holds up no backup. A
@@ -103,9 +109,7 @@ func backupOne(ctx context.Context, log *slog.Logger, repo config.Repository, ru
 	}
 	o, level, result := succeeded, slog.LevelInfo, string(res.Status)
 	switch {
-	// Interrupted only if the signal is why it failed: a repository's own
-	// timeout, also a context error, is a failure.
-	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+	case stoppedBySignal(ctx, err):
 		o, level, result = interrupted, slog.LevelWarn, "interrupted"
 	case err != nil:
 		o, level, result = failed, slog.LevelError, "failed"

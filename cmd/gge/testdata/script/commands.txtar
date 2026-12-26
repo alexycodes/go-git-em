@@ -24,7 +24,7 @@ exits 0 gge cron -h
 stderr '^  --schedule string$'
 stderr '^  --run-on-start$'
 stderr 'GGE_LOG_LEVEL'
-! stderr 'GGE_SCHEDULE'
+! stderr 'GGE_(SCHEDULE|DRY_RUN)'
 exits 0 gge validate -h
 ! stderr '^  --schedule'
 stderr 'GGE_SCHEDULE'

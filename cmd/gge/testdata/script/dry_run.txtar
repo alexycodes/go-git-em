@@ -1,0 +1,101 @@
+# gge backup --dry-run says what a backup would do. Before the first one, it
+# creates nothing.
+exec git init -q src
+exec git -C src commit -q --allow-empty -m one
+exec git init -q --bare empty.git
+expandenv cfg.yaml
+expandenv several.yaml
+exits 0 gge backup --config cfg.yaml --dry-run
+stderr 'level=WARN msg="dry run: nothing is backed up or deleted"$'
+stderr 'level=INFO msg="dry run" output='${WORKRE}${SEP}'out input='${WORKRE}${SEP}'src result=would_create would_prune=0 duration='
+! stderr 'msg=backup'
+! exists out
+
+# Nothing new upstream.
+exits 0 gge backup --config cfg.yaml
+stderr 'result=created'
+exits 0 gge backup --config cfg.yaml --dry-run
+stderr 'result=unchanged would_prune=0'
+! stderr 'would delete'
+
+# A new commit, and a retention of 1: a backup would replace the snapshot. The
+# dry run leaves everything in the output as it is, times included. A backup
+# then does what it said.
+exec git -C src commit -q --allow-empty -m two
+listing out before
+exits 0 gge backup --config cfg.yaml --dry-run
+stderr 'level=INFO msg="would delete a snapshot" output='${WORKRE}${SEP}'out .* snapshot=\d{8}T\d{6}\.\d{3}Z\.bundle$'
+stderr 'result=would_create would_prune=1'
+listing out after
+cmp before after
+exits 0 gge backup --config cfg.yaml
+stderr 'result=created .* pruned=1'
+snapshots out 1
+
+# The variable does the same as the flag, which wins over it.
+env GGE_DRY_RUN=true
+exec git -C src commit -q --allow-empty -m three
+exits 0 gge backup --config cfg.yaml
+stderr 'level=WARN msg="dry run: nothing is backed up or deleted"$'
+stderr 'result=would_create'
+! refs-equal src out latest
+exits 0 gge backup --config cfg.yaml --dry-run=false
+stderr 'result=created'
+refs-equal src out latest
+
+# The cron command refuses to start with the variable, rather than back up for
+# real. It has no flag either.
+exits 2 gge cron --input src --output out-cron --schedule '0 0 * * *'
+stderr '^GGE_DRY_RUN is set, but only the backup command has a dry run$'
+! exists out-cron
+env GGE_DRY_RUN=false
+exits 2 gge cron --dry-run
+stderr 'flag provided but not defined: -dry-run'
+exec gge cron --input src --output out-cron --schedule '0 0 * * *' &
+waitsnapshots out-cron 1 30s
+sigterm
+wait
+stderr 'level=INFO msg=stopped$'
+env GGE_DRY_RUN=
+
+# An upstream that can't be read is a failure. The others still get their
+# answers.
+exits 1 gge backup --config several.yaml --dry-run
+stderr 'level=ERROR msg="dry run" output='${WORKRE}${SEP}'out-missing .* result=failed would_prune=0 duration=.* err="list upstream.s refs: git '
+stderr 'level=INFO msg="dry run" output='${WORKRE}${SEP}'out-empty .* result=empty '
+stderr 'level=INFO msg="dry run" output='${WORKRE}${SEP}'out .* result=unchanged '
+stderr 'level=ERROR msg="some dry runs failed" failed=1 repositories=3$'
+! exists out-missing
+! exists out-empty
+
+# No dry run pinged: only the 3 backups did, to the one repository they back up.
+grep -count=3 'ping: ' servers.log
+grep -count=3 'ping: POST /ping/src ' servers.log
+
+# It uses the key, and checks the host, as a backup does.
+exec git clone -q --bare src srv/repo.git
+exits 0 gge backup --dry-run --input $GITSSH/repo.git --output out-ssh --ssh-key $SSHKEY
+stderr 'result=would_create'
+mv known_hosts known_hosts.orig
+exits 1 gge backup --dry-run --input $GITSSH/repo.git --output out-ssh --ssh-key $SSHKEY
+stderr 'level=ERROR msg="dry run" .* result=failed .*Host key verification failed'
+! exists known_hosts
+! exists out-ssh
+
+-- cfg.yaml --
+repositories:
+  - input: src
+    output: out
+    retention: 1
+    ping: $GITHTTP/ping/src
+-- several.yaml --
+repositories:
+  - input: missing
+    output: out-missing
+    ping: $GITHTTP/ping/missing
+  - input: empty.git
+    output: out-empty
+    ping: $GITHTTP/ping/empty
+  - input: src
+    output: out
+    ping: $GITHTTP/ping/src

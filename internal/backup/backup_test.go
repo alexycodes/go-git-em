@@ -431,7 +431,7 @@ func TestRunDamagedNewest(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.run(t, Created)
-	if want := `msg="the newest snapshot is damaged: taking a new one" snapshot=` + name; !strings.Contains(e.log.String(), want) {
+	if want := `msg="the newest snapshot is damaged: a new one is due" snapshot=` + name; !strings.Contains(e.log.String(), want) {
 		t.Errorf("logs lack %q:\n%s", want, e.log)
 	}
 	// Only retention deletes snapshots, damaged or not.
@@ -700,16 +700,15 @@ exec "$GIT" "$@"`)
 	}
 }
 
-// Stopped while it reads the newest snapshot, a run doesn't take it for a
-// damaged one, which would add a new snapshot.
-func TestRunStoppedAtNewestSnapshot(t *testing.T) {
-	e := newEnv(t)
-	first := e.run(t, Created).Snapshot
+// stopAtNewestSnapshot returns a context that ends once the job's git reads the
+// newest snapshot's refs, where it hangs.
+func (e *env) stopAtNewestSnapshot(t *testing.T) context.Context {
+	t.Helper()
 	reached := filepath.Join(t.TempDir(), "reached")
 	e.job.Git = gittest.FakeGit(t, e.git.Env, `if [ "$2 $3" = "bundle list-heads" ]; then : > '`+reached+`'; exec sleep 60; fi
 exec "$GIT" "$@"`)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	t.Cleanup(cancel)
 	go func() {
 		defer cancel()
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
@@ -718,7 +717,15 @@ exec "$GIT" "$@"`)
 			}
 		}
 	}()
-	if _, err := e.job.Run(ctx); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "check the newest snapshot: ") {
+	return ctx
+}
+
+// Stopped while it reads the newest snapshot, a run doesn't take it for a
+// damaged one, which would add a new snapshot.
+func TestRunStoppedAtNewestSnapshot(t *testing.T) {
+	e := newEnv(t)
+	first := e.run(t, Created).Snapshot
+	if _, err := e.job.Run(e.stopAtNewestSnapshot(t)); !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "check the newest snapshot: ") {
 		t.Errorf("error = %v, want the cancellation at the newest snapshot", err)
 	}
 	if got := e.dirNames(t); !slices.Equal(got, []string{first}) {

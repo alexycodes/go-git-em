@@ -197,7 +197,8 @@ func TestUsesLFS(t *testing.T) {
 }
 
 // git's background maintenance would escape the run's process group and
-// timeout, so fetch and gc must keep it in the foreground.
+// timeout, so fetch and gc must keep it in the foreground. Fetch must also leave
+// HEAD alone, which git before 2.48 does anyway.
 func TestNoBackgroundMaintenance(t *testing.T) {
 	git, src, m := setup(t)
 	log := filepath.Join(t.TempDir(), "args")
@@ -214,7 +215,7 @@ exec "$GIT" "$@"`)
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"fetch --prune --quiet --no-auto-maintenance origin",
+		"-c remote.origin.followRemoteHEAD=never fetch --prune --quiet --no-auto-maintenance origin",
 		"-c gc.autoDetach=false gc --auto --quiet",
 	} {
 		if !strings.Contains(string(data), want+"\n") {
@@ -255,6 +256,21 @@ func TestFollowHead(t *testing.T) {
 				t.Errorf("after a switch: HEAD = %s, want refs/heads/other", got)
 			}
 		})
+	}
+}
+
+func TestHeadBranch(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef01234567"
+	for name, tt := range map[string]struct{ lsRemote, want string }{
+		"on a branch":  {"ref: refs/heads/main\tHEAD\n" + id + "\tHEAD\n" + id + "\trefs/heads/main\n", "refs/heads/main"},
+		"on a tag":     {"ref: refs/tags/v1\tHEAD\n" + id + "\tHEAD\n", ""},
+		"detached":     {id + "\tHEAD\n" + id + "\trefs/heads/main\n", ""},
+		"another HEAD": {id + "\tHEAD\nref: refs/heads/main\trefs/x/HEAD\n" + id + "\trefs/x/HEAD\n", ""},
+		"empty":        {"", ""},
+	} {
+		if got := headBranch([]byte(tt.lsRemote)); got != tt.want {
+			t.Errorf("%s: headBranch = %q, want %q", name, got, tt.want)
+		}
 	}
 }
 
@@ -558,5 +574,133 @@ func writeAged(t *testing.T, dir, name, content string, mtime time.Time) {
 	}
 	if err := os.Chtimes(path, mtime, mtime); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Upstream gives the refs that a Sync then brings, without a mirror and with
+// one, which it leaves alone. An annotated tag has one line, as in the
+// fingerprint.
+func TestUpstream(t *testing.T) {
+	git, src, m := setup(t)
+	upstream := func() []string {
+		t.Helper()
+		refs, oldURL, err := m.Upstream(t.Context(), src)
+		if err != nil || oldURL != "" {
+			t.Fatalf("Upstream: old URL %q, %v", oldURL, err)
+		}
+		return refs
+	}
+	want := upstream()
+	if _, err := os.Stat(filepath.Dir(m.Path)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Upstream created the output: %v", err)
+	}
+	mustSync(t, m, src)
+	if got := fingerprint(t, m); !slices.Equal(got, want) {
+		t.Errorf("the clone has\n%q\nUpstream said\n%q", got, want)
+	}
+
+	gittest.Commit(t, git, src, "two", nil)
+	gittest.Git(t, git, src, "tag", "--delete", "light")
+	before := fingerprint(t, m)
+	want = upstream()
+	if got := fingerprint(t, m); !slices.Equal(got, before) {
+		t.Errorf("Upstream changed the mirror's refs from\n%q\nto\n%q", before, got)
+	}
+	mustSync(t, m, src)
+	if got := fingerprint(t, m); !slices.Equal(got, want) {
+		t.Errorf("the fetch brought\n%q\nUpstream said\n%q", got, want)
+	}
+}
+
+// Without a mirror, the config of a repository around the current directory
+// doesn't count, as it doesn't for the clone that follows.
+func TestUpstreamInsideRepository(t *testing.T) {
+	git, src, m := setup(t)
+	around := filepath.Join(t.TempDir(), "around")
+	gittest.Git(t, git, "", "init", "--quiet", around)
+	gittest.Git(t, git, around, "config", "url."+filepath.Join(around, "nowhere")+".insteadOf", src)
+	t.Chdir(around)
+	if _, err := git.Run(t.Context(), "", "ls-remote", src); err == nil {
+		t.Fatal("the test's insteadOf has no effect")
+	}
+	if refs, _, err := m.Upstream(t.Context(), src); err != nil || !slices.Equal(refs, gittest.Refs(t, git, src)) {
+		t.Errorf("Upstream = %q, %v; want the source's refs", refs, err)
+	}
+}
+
+// The user's config can hold settings for some URLs or directories only, such
+// as a work account's ssh key. They count before the first clone, when the
+// output doesn't exist, as they do for the clone.
+func TestUpstreamConditionalConfig(t *testing.T) {
+	for _, condition := range []string{"hasconfig:remote.*.url:https://work.example.invalid/**", "gitdir:"} {
+		t.Run(condition, func(t *testing.T) {
+			git, src, m := setup(t)
+			parent := filepath.Dir(filepath.Dir(m.Path)) // the output's
+			if condition == "gitdir:" {
+				condition += filepath.Base(parent) + "/"
+			}
+			const input = "https://work.example.invalid/repo.git"
+			include := filepath.Join(t.TempDir(), "work")
+			gittest.Git(t, git, "", "config", "--file", include, "url."+src+".insteadOf", input)
+			gittest.Git(t, git, "", "config", "--global", "includeIf."+condition+".path", include)
+			if _, err := git.Run(t.Context(), "", "clone", "--quiet", "--mirror", input, filepath.Join(parent, "clone.git")); err != nil {
+				t.Skipf("the condition doesn't hold for a clone, such as hasconfig before git 2.36: %v", err)
+			}
+			if refs, _, err := m.Upstream(t.Context(), input); err != nil || !slices.Equal(refs, gittest.Refs(t, git, src)) {
+				t.Errorf("Upstream = %q, %v; want the source's refs", refs, err)
+			}
+		})
+	}
+}
+
+// Settings for the remote origin, such as remote.origin.proxy, count as for
+// Sync, whether or not there's a mirror, and after the input changed. They can
+// also be in the mirror's own config.
+func TestUpstreamConfigForOrigin(t *testing.T) {
+	git, src, m := setup(t)
+	set := func(program string) {
+		t.Helper()
+		gittest.Git(t, git, "", "config", "--global", "remote.origin.uploadpack", program)
+	}
+	fails := func(when, input string) {
+		t.Helper()
+		if refs, _, err := m.Upstream(t.Context(), input); err == nil {
+			t.Errorf("%s: Upstream = %q, want the setting to make it fail", when, refs)
+		}
+	}
+	other := filepath.Join(t.TempDir(), "other.git")
+	gittest.Git(t, git, "", "clone", "--quiet", "--mirror", src, other)
+	for _, tt := range []struct{ when, input, oldURL string }{{"no mirror", src, ""}, {"a mirror", src, ""}, {"another input", other, src}} {
+		set("no-such-program")
+		fails(tt.when, tt.input)
+		set("git-upload-pack")
+		if _, oldURL, err := m.Upstream(t.Context(), tt.input); err != nil || oldURL != tt.oldURL {
+			t.Errorf("%s: old URL %q, %v; want %q", tt.when, oldURL, err, tt.oldURL)
+		}
+		mustSync(t, m, tt.input)
+	}
+	gittest.Git(t, git, "", "config", "--global", "--unset", "remote.origin.uploadpack") // git uses the first value
+	gittest.Git(t, git, m.Path, "config", "remote.origin.uploadpack", "no-such-program")
+	fails("the mirror's config", other)
+}
+
+// Failing to read the mirror is an error, as for Sync, and isn't blamed on
+// upstream. Its HEAD counts where upstream's isn't on a branch.
+func TestUpstreamGitFails(t *testing.T) {
+	git, src, m := setup(t)
+	gittest.Git(t, git, src, "switch", "--quiet", "--detach", "v1") // on no branch's tip
+	mustSync(t, m, src)
+	for command, want := range map[string]string{
+		"config":       "read the mirror: git ",
+		"ls-remote":    "list upstream's refs: git ",
+		"symbolic-ref": "read the mirror: git ",
+		"rev-parse":    "read the mirror: git ",
+	} {
+		failing := &Mirror{Path: m.Path, Git: gittest.FakeGit(t, git.Env, `case " $* " in *" `+command+` "*) echo "fatal: simulated" >&2; exit 128 ;; esac
+exec "$GIT" "$@"`)}
+		refs, _, err := failing.Upstream(t.Context(), src)
+		if gitcmd.ExitCode(err) != 128 || !strings.HasPrefix(err.Error(), want) || refs != nil {
+			t.Errorf("%s fails: Upstream = %q, %v; want %q and git's error", command, refs, err, want)
+		}
 	}
 }

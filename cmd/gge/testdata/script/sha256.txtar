@@ -1,7 +1,10 @@
-# A SHA-256 repository backs up, restores and checks like a SHA-1 one.
+# A SHA-256 repository backs up, restores and checks like a SHA-1 one. So does
+# its dry run, which has no repository to take the object format from at first.
 exec git init -q --object-format=sha256 src
 exec git -C src add README
 exec git -C src commit -q -m one
+exec gge backup --dry-run --config cfg.yaml
+stderr 'result=would_create'
 exec gge backup --config cfg.yaml
 stderr 'result=created'
 exec git -C out/mirror.git config extensions.objectFormat
@@ -14,6 +17,8 @@ refs-equal src out latest
 exec gge backup --config cfg.yaml
 stderr 'result=unchanged'
 ! stderr 'level=(WARN|ERROR)'
+exec gge backup --dry-run --config cfg.yaml
+stderr 'result=unchanged'
 snapshots out 1
 
 # A fetch of a few objects leaves them loose in the mirror, for the check.

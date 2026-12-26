@@ -74,12 +74,21 @@ Flags go after the command, and `gge <command> -h` lists them:
 | `--ssh-key` | | ✓ | ✓ | | | Default `ssh_key` |
 | `--ping` | | ✓ | ✓ | | | The `--input` repository's `ping` |
 | `--parallel` | `4` | ✓ | ✓ | ✓ | | Repositories at once. Wins over the config file's `parallel`. |
+| `--dry-run` | | ✓ | | | | Say what a backup would do now, and change nothing (see below) |
 | `--run-on-start` | `true` | | ✓ | | | Back up everything at startup |
 | `--full` | | | | ✓ | | Also restore every snapshot as a test |
 | `--log-level` | `info` | ✓ | ✓ | ✓ | ✓ | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | ✓ | ✓ | ✓ | ✓ | `text` or `json` |
 
-Every flag can also be set with an environment variable: `GGE_` and the flag's name, such as `GGE_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GGE_SCHEDULE`, `GGE_RETENTION`, `GGE_SSH_KEY`, `GGE_PING` and `GGE_PARALLEL`, to print the values the other commands would use.
+Every flag can also be set with an environment variable: `GGE_` and the flag's name, such as `GGE_LOG_LEVEL`. A command ignores the variables of flags it doesn't take, but `gge validate` also reads `GGE_SCHEDULE`, `GGE_RETENTION`, `GGE_SSH_KEY`, `GGE_PING` and `GGE_PARALLEL`, to print the values the other commands would use, and `gge cron` refuses to start with `GGE_DRY_RUN=true`.
+
+`gge backup --dry-run` contacts each repository and logs, at the `info` level, whether a backup would take a snapshot (`result=would_create`) and which old ones it would delete. It downloads nothing, changes nothing, and never calls `ping`. It exits 1 if a repository can't be read. It can't tell whether:
+
+- the download would succeed, and finish within `timeout`
+- the output can be written, and has enough space
+- the mirror's data is intact (`gge check` can)
+- the new snapshot would pass its test restore
+- the repository uses Git LFS
 
 ## Backups
 

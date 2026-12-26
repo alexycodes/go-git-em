@@ -24,7 +24,8 @@ import (
 )
 
 // Exit codes. A daemon stopped by a signal exits exitOK. exitFail also covers
-// backup, check or validate interrupted at startup, and runtime errors.
+// backup, check or validate interrupted at startup, and runtime errors. A dry
+// run of a backup exits as the backup does.
 const (
 	exitOK    = 0 // success
 	exitFail  = 1 // a backup failed, a check found damage or couldn't check, or either was interrupted or found its output locked
@@ -197,6 +198,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	case "validate":
 		return printReport(ctx, logger, stdout, validateReport{Git: gitVersion, Config: filePath(file), Parallel: parallel, Repositories: repos})
 	case "backup":
+		if f.dryRun {
+			return runDryRun(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.DryRunResult, error) {
+				return (&backup.Job{Repo: repo, Git: git, Log: log}).DryRun(ctx)
+			})
+		}
 		return runOnce(ctx, logger, repos, parallel, runBackup)
 	case "check":
 		return runCheck(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.CheckResult, error) {
@@ -216,7 +222,7 @@ type flags struct {
 	ping                                    string
 	retention                               int
 	parallel                                minIntFlag // 0 if not set
-	runOnStart, full                        bool
+	runOnStart, full, dryRun                bool
 	logLevel, logFormat                     choiceFlag
 }
 
@@ -260,8 +266,13 @@ func newFlags(cmd command, w io.Writer) *flags {
 	} else {
 		settings.Var(&f.parallel, "parallel", "maximum number of backups running at once"+parallelDefault)
 	}
+	if cmd.name == "backup" {
+		fs.BoolVar(&f.dryRun, "dry-run", false, "contact each repository and say what a backup would do now, without backing up or deleting anything")
+	}
 	if cmd.name == "cron" {
 		fs.BoolVar(&f.runOnStart, "run-on-start", true, "back up every repository at startup")
+		// Read only to be refused if true (checkFlagCombinations).
+		f.varsOnly.BoolVar(&f.dryRun, "dry-run", false, "")
 	}
 	fs.Var(&f.logLevel, "log-level", "log level: "+f.logLevel.list())
 	fs.Var(&f.logFormat, "log-format", "log format: "+f.logFormat.list())
@@ -361,9 +372,9 @@ func commandUsage(f *flags, cmd command) {
 	fmt.Fprintf(w, "\n%s\nEach flag can also be set with an environment variable: %s, then the\n"+
 		"flag's name in capitals with _ for -, such as %sLOG_LEVEL. A flag on the\n"+
 		"command line wins over its variable.\n", flagLine.ReplaceAllString(defaults.String(), "  --"), envPrefix, envPrefix)
-	var names []string
-	f.varsOnly.VisitAll(func(fl *flag.Flag) { names = append(names, envName(fl.Name)) })
-	if names != nil {
+	if cmd.name == "validate" {
+		var names []string
+		f.varsOnly.VisitAll(func(fl *flag.Flag) { names = append(names, envName(fl.Name)) })
 		fmt.Fprintf(w, "\nThese variables of the other commands' flags count too:\n%s.\n", strings.Join(names, ", "))
 	}
 }
@@ -405,10 +416,16 @@ func setFromEnv(fs *flag.FlagSet, getenv func(string) string) error {
 	return errors.Join(errs...)
 }
 
-// checkFlagCombinations checks that --input and --output come together, and
-// that --schedule, --retention and --ping come with them.
+// checkFlagCombinations checks that --input and --output come together, that
+// --schedule, --retention and --ping come with them, and that the cron command
+// isn't asked for a dry run.
 func checkFlagCombinations(f *flags, set map[string]bool) error {
 	var errs []error
+	// Ignoring the variable, as those of other flags a command doesn't take,
+	// would back up and delete old snapshots although a dry run was asked for.
+	if f.dryRun && f.varsOnly.Lookup("dry-run") != nil {
+		errs = append(errs, fmt.Errorf("%s is set, but only the backup command has a dry run", f.label("dry-run")))
+	}
 	if set["input"] && !set["output"] {
 		errs = append(errs, errors.New("--input needs --output"))
 	}

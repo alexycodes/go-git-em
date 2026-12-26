@@ -21,6 +21,9 @@ exits 1 gge backup --input https://me:hunter2@127.0.0.1:1/x.git --output out-sec
 stderr 'input=https://xxxxx@127\.0\.0\.1:1/x\.git result=failed'
 stderr 'err=.*https://xxxxx@127\.0\.0\.1:1/x\.git'
 ! stderr hunter2
+exits 1 gge backup --dry-run --input https://me:hunter2@127.0.0.1:1/x.git --output out-secret
+stderr 'err=.*remote\.origin\.url=https://xxxxx@127\.0\.0\.1:1/x\.git'
+! stderr hunter2
 
 -- cfg.yaml --
 repositories:
