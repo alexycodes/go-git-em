@@ -6,6 +6,13 @@ exec git -C two commit -q --allow-empty -m two
 exits 0 gge backup --input one --output out
 ! stderr 'input changed'
 
+# A dry run warns too, but leaves the mirror's origin as it is.
+exits 0 gge backup --dry-run --input two --output out
+stderr 'level=WARN msg="the input changed: a backup would point the mirror at it" output='${WORKRE}${SEP}'out input='${WORKRE}${SEP}'two was='${WORKRE}${SEP}'one'
+stderr 'result=would_create'
+exec git -C out/mirror.git config --get remote.origin.url
+stdout '^'${WORKRE}${SEP}'one$'
+
 exits 0 gge backup --input two --output out
 stderr 'level=WARN msg="the input changed: the mirror now fetches from it" output='${WORKRE}${SEP}'out input='${WORKRE}${SEP}'two was='${WORKRE}${SEP}'one'
 stderr 'result=created'

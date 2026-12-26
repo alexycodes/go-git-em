@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -108,6 +109,27 @@ func Refs(t testing.TB, git *gitcmd.Runner, dir string) []string {
 	refs := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
 	slices.Sort(refs)
 	return refs
+}
+
+// Listing describes everything in dir, dir included, with a line each: its
+// mode, size, modification time and path. It's empty if dir doesn't exist.
+func Listing(dir string) (string, error) {
+	var lines strings.Builder
+	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path) // on Windows, the DirEntry's can be out of date
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(&lines, info.Mode(), info.Size(), info.ModTime(), path)
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return lines.String(), err
 }
 
 // DamageObject flips 4 bytes in the middle of an object's data, in a pack of

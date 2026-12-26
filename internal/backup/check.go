@@ -161,10 +161,7 @@ func outsideCause(err error) bool {
 
 // timed runs f under the repository's timeout, if it has one.
 func (j *Job) timed(ctx context.Context, f func(context.Context) error) error {
-	if j.Repo.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, j.Repo.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := j.withTimeout(ctx)
+	defer cancel()
 	return f(ctx)
 }

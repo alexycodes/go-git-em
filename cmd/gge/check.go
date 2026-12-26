@@ -60,7 +60,7 @@ func checkOne(ctx context.Context, log *slog.Logger, repo config.Repository, che
 	// still counts as damage. err says what else happened.
 	case res.Damaged > 0 || res.Mirror == backup.MirrorDamaged:
 		o, level, result = damaged, slog.LevelError, "damaged"
-	case errors.Is(err, context.Canceled) && ctx.Err() != nil:
+	case stoppedBySignal(ctx, err):
 		o, level, result = interrupted, slog.LevelWarn, "interrupted"
 	case err != nil:
 		o, level, result = failed, slog.LevelError, "failed"

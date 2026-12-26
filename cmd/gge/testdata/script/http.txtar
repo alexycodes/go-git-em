@@ -1,12 +1,17 @@
-# A backup over smart HTTP.
+# A backup over smart HTTP, with a dry run before and after it.
 exec git init -q work
 exec git -C work commit -q --allow-empty -m one
 exec git clone -q --bare work srv/repo.git
+exits 0 gge backup --dry-run --input $GITHTTP/repo.git --output out
+stderr 'result=would_create'
 exits 0 gge backup --input $GITHTTP/repo.git --output out
 stderr 'level=INFO msg=backup output='${WORKRE}${SEP}'out input=http://127\.0\.0\.1:\d+/repo\.git result=created'
 snapshots out 1
 restore out latest restored
 refs-equal srv/repo.git out latest
+
+exits 0 gge backup --dry-run --input $GITHTTP/repo.git --output out
+stderr 'result=unchanged'
 
 # The next run fetches into the mirror, and follows a new default branch.
 exec git -C work switch -q -c trunk

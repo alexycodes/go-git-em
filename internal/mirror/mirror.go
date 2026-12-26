@@ -45,11 +45,11 @@ func (m *Mirror) Sync(ctx context.Context, input string) (cloned bool, oldURL st
 		return false, "", err
 	}
 
-	out, err := m.run(ctx, "config", "--get", "remote.origin.url")
+	url, err := m.originURL(ctx)
 	if err != nil {
 		return false, "", err
 	}
-	if url := strings.TrimSpace(string(out)); url != input {
+	if url != input {
 		if _, err := m.run(ctx, "remote", "set-url", "origin", "--", input); err != nil {
 			return false, "", err
 		}
@@ -58,8 +58,16 @@ func (m *Mirror) Sync(ctx context.Context, input string) (cloned bool, oldURL st
 	// The mirror's refspec, +refs/*:refs/*, follows force-pushes, and --prune
 	// drops refs deleted upstream. Background maintenance would leave the
 	// run's process group and outlive its timeout: Housekeep runs it instead.
-	_, err = m.run(ctx, "fetch", "--prune", "--quiet", "--no-auto-maintenance", "origin")
+	// HEAD is FollowHead's: git 2.48 and later would point it at a branch that
+	// upstream's detached HEAD happens to share a commit with.
+	_, err = m.run(ctx, "-c", "remote.origin.followRemoteHEAD=never", "fetch", "--prune", "--quiet", "--no-auto-maintenance", "origin")
 	return false, oldURL, err
+}
+
+// originURL returns the URL that the mirror fetches from.
+func (m *Mirror) originURL(ctx context.Context) (string, error) {
+	out, err := m.run(ctx, "config", "--get", "remote.origin.url")
+	return strings.TrimSpace(string(out)), err
 }
 
 // clone clones into a temporary directory first, so that an interrupted
@@ -86,19 +94,9 @@ func (m *Mirror) FollowHead(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// The pattern also matches refs ending in /HEAD, such as
-	// refs/remotes/origin/HEAD: only "ref: <branch>\tHEAD" is upstream's own.
-	var branch string
-	for line := range strings.Lines(string(out)) {
-		if ref, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "ref: "); ok {
-			if b, ok := strings.CutSuffix(ref, "\tHEAD"); ok {
-				branch = b
-				break
-			}
-		}
-	}
-	if !strings.HasPrefix(branch, "refs/heads/") {
-		return nil // upstream is empty, or its HEAD isn't on a branch
+	branch := headBranch(out)
+	if branch == "" {
+		return nil
 	}
 	// A branch created since the fetch: the next run will have it.
 	if _, err := m.run(ctx, "show-ref", "--verify", "--quiet", branch); gitcmd.ExitCode(err) == 1 {
@@ -111,6 +109,113 @@ func (m *Mirror) FollowHead(ctx context.Context) error {
 	}
 	_, err = m.run(ctx, "symbolic-ref", "HEAD", branch)
 	return err
+}
+
+// headBranch returns the branch upstream's HEAD is on, given the output of git
+// ls-remote --symref, or "" if upstream is empty or its HEAD isn't on a branch.
+func headBranch(lsRemote []byte) string {
+	for line := range strings.Lines(string(lsRemote)) {
+		// Refs ending in /HEAD, such as refs/remotes/origin/HEAD, can have a
+		// "ref: " line too: only "ref: <branch>\tHEAD" is upstream's own.
+		target, name, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "\t")
+		if name == "HEAD" && strings.HasPrefix(target, "ref: refs/heads/") {
+			return strings.TrimPrefix(target, "ref: ")
+		}
+	}
+	return ""
+}
+
+// Upstream returns what Fingerprint would after a Sync with input and
+// FollowHead, and the old URL that Sync would. It downloads no object and
+// changes nothing, and the mirror needn't exist.
+func (m *Mirror) Upstream(ctx context.Context, input string) (refs []string, oldURL string, err error) {
+	exists := true
+	if _, err := os.Stat(m.Path); errors.Is(err, fs.ErrNotExist) {
+		exists = false
+	} else if err != nil {
+		return nil, "", fmt.Errorf("read the mirror: %w", err)
+	}
+	// As for Sync, the user's git config counts, with its settings for the
+	// remote origin and for some URLs or directories only (includeIf). That of
+	// a repository around the current directory must not, so git always gets a
+	// --git-dir: the mirror, unless there's none or its origin has another URL,
+	// which would win over input.
+	repo := &Mirror{Path: noRepository(filepath.Dir(m.Path)), Git: m.Git}
+	if exists {
+		url, err := m.originURL(ctx)
+		if err != nil {
+			return nil, "", fmt.Errorf("read the mirror: %w", err)
+		}
+		if url == input {
+			repo = m
+		} else {
+			oldURL = url
+		}
+	}
+	out, err := repo.run(ctx, "-c", "remote.origin.url="+input, "ls-remote", "--symref", "origin")
+	if err != nil {
+		return nil, oldURL, fmt.Errorf("list upstream's refs: %w", err)
+	}
+	objects := remoteRefs(out)
+	// A clone takes upstream's HEAD. A mirror's HEAD follows it only to a branch
+	// that the mirror gets.
+	if _, follows := objects[headBranch(out)]; exists && !follows {
+		head, err := m.headAmong(ctx, objects)
+		if err != nil {
+			return nil, oldURL, fmt.Errorf("read the mirror: %w", err)
+		}
+		if head == "" {
+			delete(objects, "HEAD")
+		} else {
+			objects["HEAD"] = head
+		}
+	}
+	for name, object := range objects {
+		refs = append(refs, object+" "+name)
+	}
+	slices.Sort(refs)
+	return refs, oldURL, nil
+}
+
+// remoteRefs returns the objects, by name, of the refs and HEAD in the output
+// of git ls-remote --symref.
+func remoteRefs(lsRemote []byte) map[string]string {
+	objects := make(map[string]string)
+	for line := range strings.Lines(string(lsRemote)) {
+		object, name, _ := strings.Cut(strings.TrimSuffix(line, "\n"), "\t")
+		// A tag^{} line gives the commit of an annotated tag.
+		if !strings.HasPrefix(object, "ref: ") && !strings.HasSuffix(name, "^{}") {
+			objects[name] = object
+		}
+	}
+	return objects
+}
+
+// noRepository returns the path of a repository that doesn't exist, in dir or
+// the closest directory above it that does: git fails on an includeIf
+// "gitdir:..." if the repository's parent directory is missing.
+func noRepository(dir string) string {
+	for {
+		parent := filepath.Dir(dir)
+		if _, err := os.Stat(dir); err == nil || parent == dir {
+			return filepath.Join(dir, "no-mirror.git")
+		}
+		dir = parent
+	}
+}
+
+// headAmong returns the object the mirror's HEAD would point at if the
+// mirror's refs were objects, by ref name, or "" if its branch isn't there.
+func (m *Mirror) headAmong(ctx context.Context, objects map[string]string) (string, error) {
+	out, err := m.run(ctx, "symbolic-ref", "--quiet", "HEAD")
+	if err == nil {
+		return objects[strings.TrimSpace(string(out))], nil
+	}
+	if gitcmd.ExitCode(err) != 1 {
+		return "", err
+	}
+	out, err = m.run(ctx, "rev-parse", "--verify", "--quiet", "HEAD") // detached
+	return strings.TrimSpace(string(out)), err
 }
 
 // Fingerprint returns the mirror's refs, and HEAD if it points at a commit, as

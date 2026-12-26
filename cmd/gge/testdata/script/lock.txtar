@@ -1,11 +1,15 @@
 # A second go-git-em on an output that one is backing up skips it, and leaves
-# the first one's work in progress alone.
+# the first one's work in progress alone. A dry run takes no lock, so it answers.
+exec git init -q src
+exec git -C src commit -q --allow-empty -m one
 expandenv cfg.yaml
 exec gge cron --config cfg.yaml &
 waitfor servers.log 30s 'hang: GET /hang/repo.git/'
 exits 1 gge backup --config cfg.yaml
 stderr 'level=WARN msg=backup output='${WORKRE}${SEP}'out .* result=skipped reason="another go-git-em is using this output"'
 stderr 'level=ERROR msg="some outputs were locked by another go-git-em" locked=1 repositories=1'
+exits 0 gge backup --dry-run --input src --output out
+stderr 'msg="dry run" .* result=would_create '
 exists out/mirror.git.tmp
 sigterm
 wait

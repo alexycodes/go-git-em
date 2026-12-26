@@ -34,6 +34,7 @@ var scriptCmds = map[string]func(*testscript.TestScript, bool, []string){
 	"bundle-has":    cmdBundleHas,
 	"damage":        cmdDamage,
 	"shares-files":  cmdSharesFiles,
+	"listing":       cmdListing,
 	"waitsnapshots": cmdWaitSnapshots,
 	"waitfor":       cmdWaitFor,
 	"sigterm":       cmdSigterm,
@@ -266,6 +267,22 @@ func cmdSharesFiles(ts *testscript.TestScript, neg bool, args []string) {
 	}
 }
 
+// cmdListing writes the mode, size, modification time and path of everything
+// in a directory to a file, so that cmp can tell whether anything changed:
+//
+//	listing <dir> <file>
+func cmdListing(ts *testscript.TestScript, neg bool, args []string) {
+	if neg || len(args) != 2 {
+		ts.Fatalf("usage: listing <dir> <file>")
+	}
+	lines, err := gittest.Listing(ts.MkAbs(args[0]))
+	ts.Check(err)
+	if lines == "" {
+		ts.Fatalf("%s doesn't exist", args[0])
+	}
+	ts.Check(os.WriteFile(ts.MkAbs(args[1]), []byte(lines), 0o644))
+}
+
 func files(ts *testscript.TestScript, dir string) []fs.FileInfo {
 	var infos []fs.FileInfo
 	ts.Check(filepath.WalkDir(ts.MkAbs(dir), func(path string, d fs.DirEntry, err error) error {
@@ -381,6 +398,8 @@ exec git -C src bundle create -q $WORK/out/snapshots/20260101T000000.000Z.bundle
 		"object_loose":         {fixture + "damage src/.git HEAD\n", "HEAD isn't in a pack of"},
 		"no_shared_file":       {fixture + "shares-files src out\n", "share a file: false"},
 		"shared_file":          {fixture + "exec git clone -q --bare src linked.git\n! shares-files src/.git/objects linked.git/objects\n", "share a file: true"},
+		"nothing_to_list":      {"listing out before\n", "out doesn't exist"},
+		"listing_changed":      {fixture + "listing out before\ncp before out/new\nlisting out after\ncmp before after\n", "before and after differ"},
 		"snapshot_count":       {fixture + "snapshots out 2\n", "out has 1 snapshots, want 2"},
 		"no_such_snapshot":     {fixture + "restore out 2 restored\n", "out has 1 snapshots, so no snapshot 2"},
 		"damaged_restore":      {"mkdir out/snapshots\ncp garbage out/snapshots/20260101T000000.000Z.bundle\nrestore out latest restored\n-- garbage --\nnot a bundle\n", "git clone"},

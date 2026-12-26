@@ -80,11 +80,8 @@ type Job struct {
 // before its snapshot is complete deletes no snapshot, so the older ones keep
 // what upstream may have just lost.
 func (j *Job) Run(ctx context.Context) (Result, error) {
-	if j.Repo.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, j.Repo.Timeout)
-		defer cancel()
-	}
+	ctx, cancel := j.withTimeout(ctx)
+	defer cancel()
 	git := *j.Git
 	git.SSHKey = j.Repo.SSHKey
 	log := j.logger()
@@ -146,11 +143,7 @@ func (j *Job) Run(ctx context.Context) (Result, error) {
 	if len(refs) == 0 {
 		// No retention either: when upstream has lost everything, the
 		// snapshots are all that's left of it.
-		if len(all) == 0 {
-			log.WarnContext(ctx, "upstream has no refs: no snapshot")
-		} else {
-			log.WarnContext(ctx, "upstream has only pull request refs, and pull_requests is false: no snapshot")
-		}
+		warnEmpty(ctx, log, all)
 		return Result{Status: Empty}, nil
 	}
 
@@ -222,6 +215,24 @@ func without(refs, exclude []string) []string {
 	})
 }
 
+// warnEmpty warns that there's nothing to snapshot, given all of upstream's
+// refs: none, or only those that snapshots leave out.
+func warnEmpty(ctx context.Context, log *slog.Logger, all []string) {
+	if len(all) == 0 {
+		log.WarnContext(ctx, "upstream has no refs: no snapshot")
+	} else {
+		log.WarnContext(ctx, "upstream has only pull request refs, and pull_requests is false: no snapshot")
+	}
+}
+
+// withTimeout returns ctx under the repository's timeout, if it has one.
+func (j *Job) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if j.Repo.Timeout > 0 {
+		return context.WithTimeout(ctx, j.Repo.Timeout)
+	}
+	return ctx, func() {}
+}
+
 // logger returns Log, or a logger that discards.
 func (j *Job) logger() *slog.Logger {
 	if j.Log == nil {
@@ -247,14 +258,14 @@ func (j *Job) lock(ctx context.Context, log *slog.Logger) (unlock func(), locked
 
 // matches reports whether the snapshot at path holds exactly refs, intact. A
 // snapshot whose refs can't be read, or that is damaged, doesn't, so a new one
-// is taken.
+// is due.
 func matches(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, repo, path string, refs []string) (bool, error) {
 	heads, err := bundle.Heads(ctx, git, repo, path)
 	if ctx.Err() != nil {
 		return false, ctx.Err() // not the snapshot's fault
 	}
 	if err != nil {
-		log.WarnContext(ctx, "can't read the newest snapshot's refs: taking a new one", "snapshot", filepath.Base(path), "err", err)
+		log.WarnContext(ctx, "can't read the newest snapshot's refs: a new one is due", "snapshot", filepath.Base(path), "err", err)
 		return false, nil
 	}
 	if !slices.Equal(heads, refs) {
@@ -267,7 +278,7 @@ func matches(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, repo, pa
 		return false, ctx.Err()
 	}
 	if err != nil {
-		log.WarnContext(ctx, "the newest snapshot is damaged: taking a new one", "snapshot", filepath.Base(path), "err", err)
+		log.WarnContext(ctx, "the newest snapshot is damaged: a new one is due", "snapshot", filepath.Base(path), "err", err)
 		return false, nil
 	}
 	return true, nil
