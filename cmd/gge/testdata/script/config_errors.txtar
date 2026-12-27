@@ -47,6 +47,11 @@ stdout '^    ssh_key: '${WORKRE}${SEP}'open_key$'
 exits 2 gge validate --config typo.yaml
 stderr 'problem="typo\.yaml: line 4: unknown key \\"retension\\""'
 
+# A password with a "/" in it, which git would cut there: it isn't shown.
+exits 2 gge validate --input https://me:hun/ter2@example.invalid/a.git --output a
+stderr 'problem="--input repository \(https://xxxxx@example\.invalid/a\.git\): input has a port that isn.t a number: a \\"/\\" in a password must be written %2F"'
+! stderr 'hun|ter2'
+
 # YAML that doesn't parse.
 exits 2 gge validate --config broken.yaml
 stderr 'problem="broken\.yaml: line 2: found character that cannot start any token"'

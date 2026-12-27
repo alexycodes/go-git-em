@@ -403,14 +403,18 @@ func TestRunRemovesTemporaryFiles(t *testing.T) {
 }
 
 func TestRunUnreadableNewest(t *testing.T) {
-	e := newEnv(t)
-	name := e.run(t, Created).Snapshot
-	if err := os.WriteFile(filepath.Join(e.job.Repo.Output, SnapshotsDir, name), []byte("garbage"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	e.run(t, Created)
-	if !strings.Contains(e.log.String(), "can't read the newest snapshot's refs") {
-		t.Errorf("no warning about the unreadable snapshot:\n%s", e.log)
+	for name, content := range map[string][]byte{"garbage": []byte("garbage"), "zeros": make([]byte, 1<<20)} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			name := e.run(t, Created).Snapshot
+			if err := os.WriteFile(filepath.Join(e.job.Repo.Output, SnapshotsDir, name), content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			e.run(t, Created)
+			if want := `can't read the newest snapshot's refs: a new one is due" snapshot=` + name; !strings.Contains(e.log.String(), want) {
+				t.Errorf("logs lack %q:\n%s", want, e.log)
+			}
+		})
 	}
 }
 
@@ -642,6 +646,7 @@ exec "$GIT" "$@"`,
 	for name, script := range scripts {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
+			e.job.Repo.TestRestore = false // it would hide what the other checks miss
 			e.job.Git = gittest.FakeGit(t, e.git.Env, script)
 			res, err := e.job.Run(t.Context())
 			if err == nil {
@@ -980,6 +985,32 @@ exec "$GIT" "$@"`)
 	e.run(t, Unchanged)
 	if !strings.Contains(e.log.String(), "can't read upstream's default branch") {
 		t.Errorf("no warning:\n%s", e.log)
+	}
+}
+
+// Upstream's HEAD needn't be on a branch. The mirror's then stays on its own.
+func TestRunUpstreamDetached(t *testing.T) {
+	e := newEnv(t)
+	e.run(t, Created)
+	gittest.Git(t, e.git, e.src, "switch", "--quiet", "--detach", "feature")
+	e.run(t, Unchanged)
+	if head := gittest.Git(t, e.git, filepath.Join(e.job.Repo.Output, MirrorDir), "symbolic-ref", "HEAD"); head != "refs/heads/main" {
+		t.Errorf("the mirror's HEAD = %s, want it unchanged", head)
+	}
+	if e.log.Len() != 0 {
+		t.Errorf("unexpected warnings:\n%s", e.log)
+	}
+}
+
+// By then the snapshot is safe, so a failed gc fails nothing.
+func TestRunHousekeepingFails(t *testing.T) {
+	e := newEnv(t)
+	// git gets --git-dir=<mirror> -c gc.autoDetach=false gc.
+	e.job.Git = gittest.FakeGit(t, e.git.Env, `if [ "$4" = gc ]; then echo "fatal: simulated" >&2; exit 128; fi
+exec "$GIT" "$@"`)
+	e.run(t, Created)
+	if want := `level=WARN msg="git gc failed" err="git `; !strings.Contains(e.log.String(), want) {
+		t.Errorf("logs lack %q:\n%s", want, e.log)
 	}
 }
 

@@ -33,6 +33,15 @@ stderr 'level=INFO msg=check .* result=intact snapshots=2 damaged=0 mirror=missi
 ! exists out/test-restore.tmp
 mv mirror.git out/mirror.git
 
+# A mirror that lost its packs, though everything left in it is intact.
+mv out/mirror.git/objects/pack packs
+mkdir out/mirror.git/objects/pack
+exits 1 gge check --config cfg.yaml
+stderr 'level=ERROR msg="the mirror is damaged: delete it, and the next backup clones it again" .* err="git .* rev-list '
+stderr 'result=damaged snapshots=2 damaged=0 mirror=damaged '
+rm out/mirror.git/objects/pack
+mv packs out/mirror.git/objects/pack
+
 # An output that doesn't exist: never backed up, or not mounted. It fails the
 # check, which creates nothing.
 exits 1 gge check --input ./src --output never

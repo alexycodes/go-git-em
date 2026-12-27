@@ -35,6 +35,10 @@ func (m *Mirror) run(ctx context.Context, args ...string) ([]byte, error) {
 	return m.Git.Run(ctx, "", append([]string{"--git-dir=" + m.Path}, args...)...)
 }
 
+// errShallow means the input lacks a part of its history. A mirror of it would
+// be shallow too, and so would the snapshots, which git can't restore.
+var errShallow = errors.New("the input is a shallow clone, without its whole history: run git fetch --unshallow in it")
+
 // Sync clones input into the mirror the first time, and fetches from it
 // afterwards, which it reports with cloned. If the mirror's origin was another
 // URL, Sync points it at input and returns the old URL; otherwise it returns "".
@@ -60,14 +64,22 @@ func (m *Mirror) Sync(ctx context.Context, input string) (cloned bool, oldURL st
 	// run's process group and outlive its timeout: Housekeep runs it instead.
 	// HEAD is FollowHead's: git 2.48 and later would point it at a branch that
 	// upstream's detached HEAD happens to share a commit with.
-	_, err = m.run(ctx, "-c", "remote.origin.followRemoteHEAD=never", "fetch", "--prune", "--quiet", "--no-auto-maintenance", "origin")
+	_, stderr, err := m.Git.RunStderr(ctx, "", "--git-dir="+m.Path, "-c", "remote.origin.followRemoteHEAD=never", "fetch", "--prune", "--quiet", "--no-auto-maintenance", "origin")
+	// git only warns about the refs it leaves behind for this, and succeeds.
+	if err == nil && strings.Contains(stderr, "because shallow roots are not allowed to be updated") {
+		err = errShallow
+		// It keeps the objects it fetched, again at every run.
+		if gcErr := m.Housekeep(ctx); gcErr != nil {
+			err = fmt.Errorf("%w; git gc failed: %w", err, gcErr)
+		}
+	}
 	return false, oldURL, err
 }
 
 // originURL returns the URL that the mirror fetches from.
 func (m *Mirror) originURL(ctx context.Context) (string, error) {
 	out, err := m.run(ctx, "config", "--get", "remote.origin.url")
-	return strings.TrimSpace(string(out)), err
+	return strings.TrimSuffix(string(out), "\n"), err // a path can end in a space
 }
 
 // clone clones into a temporary directory first, so that an interrupted
@@ -77,13 +89,29 @@ func (m *Mirror) clone(ctx context.Context, input string) error {
 	if err := os.RemoveAll(tmp); err != nil {
 		return err
 	}
+	// clone.defaultRemoteName: the later commands need the remote to be origin,
+	// whatever the user's config says. git before 2.39 refuses --origin here.
 	// --no-local: copy a local input's objects rather than hard-link them,
 	// so the backup shares no files with the original.
-	if _, err := m.Git.Run(ctx, "", "clone", "--mirror", "--no-local", "--quiet", "--", input, tmp); err != nil {
+	_, err := m.Git.Run(ctx, "", "-c", "clone.defaultRemoteName=origin", "clone", "--mirror", "--no-local", "--quiet", "--", input, tmp)
+	if err == nil {
+		err = (&Mirror{Path: tmp, Git: m.Git}).checkFull(ctx)
+	}
+	if err != nil {
 		_ = os.RemoveAll(tmp) // the next run would remove it anyway
 		return err
 	}
 	return os.Rename(tmp, m.Path)
+}
+
+// checkFull returns errShallow for a shallow clone, which mustn't become the
+// mirror: a fetch leaves it shallow, even once the input no longer is.
+func (m *Mirror) checkFull(ctx context.Context) error {
+	out, err := m.run(ctx, "rev-parse", "--is-shallow-repository")
+	if err == nil && strings.TrimSpace(string(out)) == "true" {
+		return errShallow
+	}
+	return err
 }
 
 // FollowHead points HEAD at upstream's default branch, which fetch doesn't
@@ -288,7 +316,8 @@ var ErrDamaged = errors.New("damaged")
 
 // Verify checks the mirror's objects: its packs with git verify-pack, which
 // hashes every object in them, then its loose objects, which a fetch of fewer
-// than transfer.unpackLimit (100) objects leaves until gc packs them.
+// than transfer.unpackLimit (100) objects leaves until gc packs them. Last, it
+// checks that no object is missing.
 func (m *Mirror) Verify(ctx context.Context) error {
 	dir := filepath.Join(m.Path, "objects", "pack")
 	entries, err := os.ReadDir(dir)
@@ -302,7 +331,15 @@ func (m *Mirror) Verify(ctx context.Context) error {
 			}
 		}
 	}
-	return m.verifyLoose(ctx)
+	if err := m.verifyLoose(ctx); err != nil {
+		return err
+	}
+	// This walks the whole history, and fails on an object that isn't there: the
+	// checks above don't notice when a pack or its index is gone. git could walk
+	// past some of them: a commit that a commit graph (gc writes one) still has,
+	// what a replace ref hides, and before git 2.34, a ref's own commit.
+	_, err = m.Git.WithEnv("GIT_REF_PARANOIA=1").Run(ctx, "", "--git-dir="+m.Path, "--no-replace-objects", "-c", "core.commitGraph=false", "rev-list", "--objects", "--all", "--quiet")
+	return err
 }
 
 // verifyLoose checks that each loose object inflates, and hashes to its name.

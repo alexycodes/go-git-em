@@ -44,6 +44,7 @@ func TestCheckPack(t *testing.T) {
 		"v2":               v2Bundle(randomBytes(100)),
 		"v2, pack v3":      append([]byte("# v2 git bundle\n"+sha1ID+" refs/heads/main\n\n"), pack(sha1.New, 3, randomBytes(100))...),
 		"v2, prerequisite": append([]byte("# v2 git bundle\n-"+sha1ID+" parent\n"+sha1ID+" refs/heads/main\n\n"), pack(sha1.New, 2, nil)...),
+		"v2, longest line": append([]byte("# v2 git bundle\n"+sha1ID+" refs/heads/"+strings.Repeat("x", maxHeaderLine-len(sha1ID+" refs/heads/\n"))+"\n\n"), pack(sha1.New, 2, nil)...),
 		"v3, sha1":         append([]byte("# v3 git bundle\n@object-format=sha1\n"+sha1ID+" refs/heads/main\n\n"), pack(sha1.New, 2, randomBytes(100))...),
 		"v3, sha256":       append([]byte("# v3 git bundle\n@object-format=sha256\n"+sha256ID+" refs/heads/main\n\n"), pack(sha256.New, 2, randomBytes(100))...),
 		"v3, filter":       append([]byte("# v3 git bundle\n@filter=blob:none\n"+sha1ID+" refs/heads/main\n\n"), pack(sha1.New, 2, randomBytes(100))...),
@@ -81,9 +82,11 @@ func TestCheckPackErrors(t *testing.T) {
 		wantErr string
 	}{
 		{"empty", nil, "not a v2 or v3 git bundle"},
+		{"signature cut short", []byte("# v2 git bundle"), "not a v2 or v3 git bundle"},
 		{"v1", []byte("# v1 git bundle\n\n"), "not a v2 or v3 git bundle"},
 		{"not a bundle", []byte("PACK...."), "not a v2 or v3 git bundle"},
 		{"header cut short", []byte("# v2 git bundle\n" + sha1ID + " refs/heads/main\n"), "bundle header: unexpected EOF"},
+		{"header line too long", append([]byte("# v2 git bundle\n"), make([]byte, maxHeaderLine+1)...), "bundle header: a line is over 65536 bytes"},
 		{"no pack", []byte("# v2 git bundle\n" + sha1ID + " refs/heads/main\n\n"), "pack header: unexpected EOF"},
 		{"pack header cut short", []byte("# v2 git bundle\n\nPACK\x00\x00"), "pack header: unexpected EOF"},
 		{"not a pack", []byte("# v2 git bundle\n\nKCAP\x00\x00\x00\x02\x00\x00\x00\x01"), "no pack after the bundle header"},
@@ -118,5 +121,31 @@ func TestCheckPackReadError(t *testing.T) {
 	cancel()
 	if err := CheckPack(ctxReader{ctx, bytes.NewReader(good)}); !errors.Is(err, context.Canceled) {
 		t.Errorf("with a cancelled context: error = %v, want context.Canceled", err)
+	}
+}
+
+// zeros is an endless file of zeros, such as a disk failure leaves. It fails
+// the test once a check has read more than any header needs.
+type zeros struct {
+	t    *testing.T
+	read int
+}
+
+func (z *zeros) Read(p []byte) (int, error) {
+	clear(p)
+	z.read += len(p)
+	if z.read > 1<<20 {
+		z.t.Fatal("CheckPack keeps reading zeros")
+	}
+	return len(p), nil
+}
+
+func TestCheckPackZeros(t *testing.T) {
+	for name, start := range map[string]string{"from the start": "", "after the signature": "# v2 git bundle\n"} {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckPack(io.MultiReader(strings.NewReader(start), &zeros{t: t})); err == nil {
+				t.Error("CheckPack accepted zeros")
+			}
+		})
 	}
 }

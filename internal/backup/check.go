@@ -22,7 +22,7 @@ const (
 	MirrorIntact    MirrorStatus = "intact"
 	MirrorDamaged   MirrorStatus = "damaged"
 	MirrorMissing   MirrorStatus = "missing"   // not cloned yet, or deleted
-	MirrorUnchecked MirrorStatus = "unchecked" // git verify-pack couldn't run
+	MirrorUnchecked MirrorStatus = "unchecked" // the check itself failed
 )
 
 // CheckResult is what a check found.

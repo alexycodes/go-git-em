@@ -1,6 +1,7 @@
 // Package backup runs one backup of one repository: it updates the mirror,
-// writes a snapshot if anything changed, and applies retention. It also
-// checks the backups an output already holds (Job.Check).
+// writes a snapshot if anything changed, and applies retention. It also says
+// what that would do (Job.DryRun), and checks the backups an output already
+// holds (Job.Check).
 package backup
 
 import (
@@ -51,7 +52,7 @@ var staleLock = func() time.Duration {
 	return time.Minute
 }()
 
-// Status says what a successful run did.
+// Status says what a successful run did, or what a dry run says it would do.
 type Status string
 
 const (

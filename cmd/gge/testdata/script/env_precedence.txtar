@@ -26,6 +26,12 @@ stdout '^    output: '${WORKRE}${SEP}'b$'
 stdout '^    schedule: 0 1 \* \* \*$'
 stdout '^    retention: 5$'
 
+# Without its own, the --input repository takes the config file's defaults.
+env GGE_RETENTION=
+exits 0 gge validate
+stdout -count=2 '^    retention: 10$'
+env GGE_RETENTION=5
+
 # Flags override the variables.
 exits 0 gge validate --output c
 stdout '^    output: '${WORKRE}${SEP}'c$'

@@ -134,6 +134,73 @@ func TestSyncNewURL(t *testing.T) {
 	}
 }
 
+// The user's git config can name a clone's remote something other than origin.
+func TestSyncRemoteName(t *testing.T) {
+	git, src, m := setup(t)
+	gittest.Git(t, git, "", "config", "--global", "clone.defaultRemoteName", "upstream")
+	mustSync(t, m, src)
+	gittest.Commit(t, git, src, "two", nil)
+	mustSync(t, m, src)
+	if got, want := fingerprint(t, m), gittest.Refs(t, git, src); !slices.Equal(got, want) {
+		t.Errorf("Fingerprint =\n%q\nwant the source's refs\n%q", got, want)
+	}
+}
+
+func TestSyncPathEndingInSpace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows drops a space at the end of a file name")
+	}
+	_, src, m := setup(t)
+	if err := os.Rename(src, src+" "); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, m, src+" ")
+	if oldURL := mustSync(t, m, src+" "); oldURL != "" {
+		t.Errorf("old URL = %q, want none", oldURL)
+	}
+}
+
+// A mirror is never made of a shallow clone, and one that exists isn't updated
+// from it: either way, the snapshots would lack part of the history.
+func TestSyncShallow(t *testing.T) {
+	git, src, m := setup(t)
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	gittest.Git(t, git, "", "clone", "--quiet", "--no-local", "--depth", "1", src, shallow)
+
+	missing := &Mirror{Path: filepath.Join(t.TempDir(), "mirror.git"), Git: git}
+	if _, _, err := missing.Sync(t.Context(), shallow); !errors.Is(err, errShallow) {
+		t.Errorf("first Sync = %v, want errShallow", err)
+	}
+	for _, path := range []string{missing.Path, missing.Path + ".tmp"} {
+		if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s exists after a failed clone: %v", filepath.Base(path), err)
+		}
+	}
+
+	mustSync(t, m, src)
+	before := fingerprint(t, m)
+	gittest.Commit(t, git, src, "cut off", nil)
+	gittest.Commit(t, git, src, "tip", nil)
+	gittest.Git(t, git, shallow, "fetch", "--quiet", "--depth", "1")
+	gittest.Git(t, git, shallow, "reset", "--quiet", "--hard", "origin/main")
+	log := filepath.Join(t.TempDir(), "args")
+	m.Git = gittest.FakeGit(t, git.Env, `echo "$@" >> '`+log+`'
+exec "$GIT" "$@"`)
+	if _, _, err := m.Sync(t.Context(), shallow); !errors.Is(err, errShallow) {
+		t.Errorf("Sync = %v, want errShallow", err)
+	}
+	// Each fetch stores its objects all the same.
+	if args, err := os.ReadFile(log); err != nil || !strings.Contains(string(args), " gc --auto ") {
+		t.Errorf("no gc after the fetch: %v\n%s", err, args)
+	}
+	if out := gittest.Git(t, git, m.Path, "rev-parse", "--is-shallow-repository"); out != "false" {
+		t.Errorf("the mirror is shallow")
+	}
+	if main := gittest.Git(t, git, m.Path, "rev-parse", "main"); !slices.Contains(before, main+" refs/heads/main") {
+		t.Errorf("main = %s, want it as before: %q", main, before)
+	}
+}
+
 func TestSyncLeftoverClone(t *testing.T) {
 	git, src, m := setup(t)
 	if err := os.MkdirAll(m.Path+".tmp/objects", 0o755); err != nil {
@@ -417,6 +484,56 @@ func TestVerify(t *testing.T) {
 			}
 			if err := m.Verify(t.Context()); gitcmd.ExitCode(err) <= 0 {
 				t.Errorf("damaged pack: Verify = %v, want git's exit status", err)
+			}
+		})
+	}
+}
+
+// Objects that are gone count as damage, although what is left is intact.
+func TestVerifyMissing(t *testing.T) {
+	for name, lost := range map[string]string{
+		"packs":                         "pack/*",
+		"pack indexes":                  "pack/*.idx",
+		"a loose blob":                  "HEAD:loose.txt",
+		"a commit, in the commit graph": "HEAD",
+		"a branch's commit":             "side",
+		"a blob behind a replace ref":   "HEAD~2:replaced.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			git, src, m := setup(t)
+			git.Env = append(git.Env, "GIT_REF_PARANOIA=0") // the default before git 2.34
+			mustSync(t, m, src)                             // one pack
+			gittest.Commit(t, git, src, "replaced", map[string]string{"replaced.txt": "an old blob\n"})
+			if err := os.Remove(filepath.Join(src, "replaced.txt")); err != nil {
+				t.Fatal(err)
+			}
+			gittest.Commit(t, git, src, "loose", map[string]string{"loose.txt": "a loose blob\n"})
+			gittest.Commit(t, git, src, "no new tree", nil)
+			gittest.Git(t, git, src, "switch", "--quiet", "--create", "side")
+			gittest.Commit(t, git, src, "side", nil)
+			mustSync(t, m, src) // and loose objects
+			gittest.Git(t, git, m.Path, "commit-graph", "write", "--reachable")
+			gittest.Git(t, git, m.Path, "replace", "HEAD~2", "HEAD~3") // after the graph, which git doesn't write with one
+			if err := m.Verify(t.Context()); err != nil {
+				t.Fatalf("intact mirror: %v", err)
+			}
+
+			pattern := lost
+			if !strings.HasPrefix(lost, "pack/") {
+				id := gittest.Git(t, git, m.Path, "--no-replace-objects", "rev-parse", lost)
+				pattern = id[:2] + "/" + id[2:]
+			}
+			paths, err := filepath.Glob(filepath.Join(m.Path, "objects", filepath.FromSlash(pattern)))
+			if err != nil || len(paths) == 0 {
+				t.Fatalf("nothing matches %s: %v", pattern, err)
+			}
+			for _, path := range paths {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Verify(t.Context()); gitcmd.ExitCode(err) <= 0 {
+				t.Errorf("Verify = %v, want git's exit status", err)
 			}
 		})
 	}

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,8 +24,8 @@ import (
 	"github.com/alexycodes/go-git-em/internal/schedule"
 )
 
-// DefaultTimeout is the timeout of a repository that neither it nor the defaults
-// section sets.
+// DefaultTimeout is the timeout when neither the repository nor the defaults
+// section sets one.
 const DefaultTimeout = 30 * time.Minute
 
 // DefaultParallel is how many repositories to back up or check at once when
@@ -74,7 +75,7 @@ type Repo struct {
 type Repository struct {
 	Input        string        `yaml:"input"`              // a URL, or an absolute local path
 	Output       string        `yaml:"output"`             // absolute
-	Schedule     string        `yaml:"schedule,omitempty"` // "" if none: only the backup command can run it
+	Schedule     string        `yaml:"schedule,omitempty"` // "" if none: only the cron command needs one
 	Retention    int           `yaml:"retention"`          // snapshots to keep; 0, the default, keeps all
 	Timeout      time.Duration `yaml:"timeout"`            // for one backup run
 	SSHKey       string        `yaml:"ssh_key,omitempty"`  // absolute, or "" to leave it to OpenSSH
@@ -273,6 +274,8 @@ func (r *resolver) input(label, input, dir string) string {
 		r.addf("%s: input starts with \"-\", which git would read as an option", label)
 	case isLocal(input):
 		return r.path(label, "input", input, dir)
+	case badPort(input):
+		r.addf("%s: input has a port that isn't a number: a \"/\" in a password must be written %%2F", label)
 	}
 	return input
 }
@@ -366,7 +369,7 @@ func noHome() string {
 }
 
 // checkSettings checks the values s sets, whether or not they end up used, so
-// a config that works with one command works with the other.
+// a config that works with one command works with the others.
 func (r *resolver) checkSettings(label string, s Settings) {
 	if s.Schedule != "" {
 		if _, err := schedule.Parse(s.Schedule); err != nil {
@@ -492,9 +495,7 @@ func splitSecret(input string) (before, secret, after string) {
 		return input, "", ""
 	}
 	end := start + len(user)
-	switch scheme, _, _ := strings.Cut(input, "://"); strings.ToLower(scheme) {
-	case "http", "https", "ftp", "ftps":
-	default:
+	if !isWeb(input) {
 		colon := strings.IndexByte(user, ':')
 		if colon < 0 {
 			return input, "", "" // a user name, not a secret
@@ -511,15 +512,54 @@ func userinfo(input string) (user string, start int, host string, ok bool) {
 		return "", 0, "", false
 	}
 	scheme, rest, _ := strings.Cut(input, "://")
-	authority := rest
-	if before, _, ok := strings.Cut(rest, "/"); ok {
-		authority = before
-	}
+	authority, _, _ := strings.Cut(rest, "/")
 	at := strings.LastIndexByte(authority, '@')
+	// ssh takes an IPv6 address without brackets: "ssh://git@::1/a.git".
+	bareIPv6 := !isWeb(input) && (at >= 0 || strings.HasPrefix(authority, ":"))
+	if p, ok := port(input); ok && !isNumber(p) && !bareIPv6 {
+		// More likely the start of a password with a "/" in it: git would read
+		// it as the port, and the password mustn't show.
+		at = strings.LastIndexByte(rest, '@')
+	}
 	if at < 0 {
 		return "", 0, "", false
 	}
-	return authority[:at], len(scheme) + len("://"), authority[at+1:], true
+	host, _, _ = strings.Cut(rest[at+1:], "/")
+	return rest[:at], len(scheme) + len("://"), host, true
+}
+
+// port returns the port of a URL input, as git would read it. ok is false if
+// there is none.
+func port(input string) (port string, ok bool) {
+	_, rest, _ := strings.Cut(input, "://")
+	host, _, _ := strings.Cut(rest, "/")
+	host = host[strings.LastIndexByte(host, '@')+1:]
+	if strings.HasPrefix(host, "[") { // an IPv6 address
+		_, host, _ = strings.Cut(host, "]")
+	}
+	_, port, ok = strings.Cut(host, ":")
+	return port, ok
+}
+
+func isNumber(s string) bool { return s != "" && strings.Trim(s, "0123456789") == "" }
+
+// badPort reports whether a URL input has a port that isn't a number. An empty
+// one is valid. Outside web URLs, only the start of a password counts: ssh may
+// take the rest, such as an IPv6 address without brackets.
+func badPort(input string) bool {
+	p, _ := port(input)
+	if p == "" || isNumber(p) {
+		return false
+	}
+	_, secret, _ := splitSecret(input)
+	return isWeb(input) || strings.Contains(secret, "/")
+}
+
+// isWeb reports whether input is a URL that git reads through curl, with a
+// user part that is all secret: a token can be the user name on its own.
+func isWeb(input string) bool {
+	scheme, _, ok := strings.Cut(input, "://")
+	return ok && slices.Contains([]string{"http", "https", "ftp", "ftps"}, strings.ToLower(scheme))
 }
 
 // isLocal reports whether git reads input as a local path: it isn't a URL

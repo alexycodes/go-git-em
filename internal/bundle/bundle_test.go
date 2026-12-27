@@ -265,3 +265,20 @@ func TestRestoreCatchesDamage(t *testing.T) {
 		}
 	}
 }
+
+// git reads a file that isn't a bundle up to its first line end, however far
+// that is, so Heads must refuse it without git.
+func TestHeadsWithoutHeader(t *testing.T) {
+	git := gittest.FakeGit(t, gittest.Env(t), "echo 'git ran' >&2; exit 1")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "zeros.bundle")
+	if err := os.WriteFile(path, make([]byte, 100<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Heads(t.Context(), git, dir, path); err == nil || !strings.Contains(err.Error(), "zeros.bundle: not a v2 or v3 git bundle") {
+		t.Errorf("Heads = %v, want the file refused", err)
+	}
+	if _, err := Heads(t.Context(), git, dir, filepath.Join(dir, "missing.bundle")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Heads = %v, want fs.ErrNotExist", err)
+	}
+}

@@ -913,7 +913,19 @@ func TestRedact(t *testing.T) {
 		{"ftps://user:secret@example.com/a.git", "ftps://xxxxx@example.com/a.git"},
 		{"ssh://git:secret@example.com/a.git", "ssh://git:xxxxx@example.com/a.git"},
 		{"git+ssh://me:secret@example.com/a.git", "git+ssh://me:xxxxx@example.com/a.git"},
+		// A "/" in the password, where git would end the host.
+		{"https://me:sec/ret@example.com/a.git", "https://xxxxx@example.com/a.git"},
+		{"https://me:s/ecr@et@example.com", "https://xxxxx@example.com"},
+		{"https://me:s@c:r/et@example.com", "https://xxxxx@example.com"},
+		{"https://me:/secret@example.com:8443/a.git", "https://xxxxx@example.com:8443/a.git"},
+		{"ssh://git:sec/ret@example.com/a.git", "ssh://git:xxxxx@example.com/a.git"},
+		{"https://me:secret@[::1]:8443/a.git", "https://xxxxx@[::1]:8443/a.git"},
 		// Nothing to hide.
+		{"https://[::1]:8443/users/@me/a.git", "https://[::1]:8443/users/@me/a.git"},
+		{"https://example.com:8443/users/@me/a.git", "https://example.com:8443/users/@me/a.git"},
+		{"https://example.com:/a.git", "https://example.com:/a.git"},
+		{"ssh://git@::1/a.git", "ssh://git@::1/a.git"},
+		{"ssh://git@example.com:me/a.git", "ssh://git@example.com:me/a.git"},
 		{"ssh://git@example.com:2222/a.git", "ssh://git@example.com:2222/a.git"},
 		{"https://example.com/a.git", "https://example.com/a.git"},
 		{"https://example.com/users/@me/a.git", "https://example.com/users/@me/a.git"},
@@ -960,12 +972,45 @@ func TestResolveProblemsHideCredentials(t *testing.T) {
 	}
 }
 
+// git takes the start of a password with a "/" in it for a port.
+func TestResolveSlashInPassword(t *testing.T) {
+	const problem = `input has a port that isn't a number: a "/" in a password must be written %2F`
+	for input, want := range map[string]string{
+		"https://me:hun/ter2@example.com/a.git":      "repository 1 (https://xxxxx@example.com/a.git): " + problem,
+		"https://me:a]b/hunter2@example.com/a.git":   "repository 1 (https://xxxxx@example.com/a.git): " + problem,
+		"ssh://git:hun/ter2@example.com/a.git":       "repository 1 (ssh://git:xxxxx@example.com/a.git): " + problem,
+		"https://example.com:org/a.git":              "repository 1 (https://example.com:org/a.git): " + problem,
+		"https://me:hun%2Fter2@example.com/a.git":    "",
+		"https://me:hunter2@example.com:8443/a.git":  "",
+		"https://[2001:db8::1]/a.git":                "",
+		"https://me:hunter2@[2001:db8::1]:443/a.git": "",
+		"https://example.com:/@me/a.git":             "",
+		"ssh://git@::1/srv/@me/a.git":                "",
+		"ssh://::1/srv/@me/a.git":                    "",
+		"ssh://git@example.com:22/a.git":             "",
+		"ssh://git@example.com:org/a.git":            "", // git and ssh fail on it, without a password to show
+	} {
+		_, err := Resolve(&File{Path: abs("/etc/go-git-em/cfg.yaml"), Repositories: []Repo{{Input: input, Output: "out"}}}, Options{WorkDir: abs("/work")})
+		if want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", input, err)
+			}
+			continue
+		}
+		if got := problems(t, err); !slices.Equal(got, []string{want}) {
+			t.Errorf("%s: problems = %q, want %q", input, got, want)
+		}
+	}
+}
+
 func TestSplitSecret(t *testing.T) {
 	tests := map[string]string{
 		"https://user:secret@example.com/a.git": "user:secret",
 		"https://ghp_token@github.com/a.git":    "ghp_token",
 		"https://user:p@ss@example.com/a.git":   "user:p@ss",
+		"https://user:pa/ss@example.com/a.git":  "user:pa/ss",
 		"ssh://git:secret@example.com/a.git":    "secret",
+		"ssh://git:sec/ret@example.com/a.git":   "sec/ret",
 		"ssh://git@example.com:2222/a.git":      "",
 		"https://example.com/users/@me/a.git":   "",
 		"git@example.com:a.git":                 "",
@@ -997,6 +1042,7 @@ func TestCredentialReplacements(t *testing.T) {
 		{"https://me:@example.com/a.git", "me:@example.com, ssh://git@example.com/b.git", "xxxxx@example.com, ssh://git@example.com/b.git"},
 		// A user name isn't rewritten anywhere else.
 		{"https://backup-robot-account-01@github.com/a.git", "/backups/backup-robot-account-01, github.com/backup-robot-account-01", "/backups/backup-robot-account-01, github.com/backup-robot-account-01"},
+		{"https://me:hun/ter2@example.com/a.git", "fatal: unable to access 'https://me:hun/ter2@example.com/a.git/': hun/ter2@example.com", "fatal: unable to access 'https://xxxxx@example.com/a.git/': xxxxx@example.com"},
 		// For ssh only the password is secret.
 		{"ssh://deploy:pw@example.com/a.git", "deploy:pw@example.com, rpw@example.org", "deploy:xxxxx@example.com, rpw@example.org"},
 	}

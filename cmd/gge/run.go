@@ -75,7 +75,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			name, _, _ = strings.Cut(name, "=") // the value can be a secret
 			fmt.Fprintf(stderr, "flags go after a command: %s\n", name)
 		} else {
-			fmt.Fprintf(stderr, "unknown command %q\n", name)
+			fmt.Fprintf(stderr, "unknown command %q\n", redactArg(name))
 		}
 		usage(stderr)
 		return exitUsage
@@ -89,7 +89,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return exitUsage // the flag package has already printed the error and usage
 	}
 	if f.fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "unexpected argument %q\n", config.Redact(f.fs.Arg(0)))
+		fmt.Fprintf(stderr, "unexpected argument %q\n", redactArg(f.fs.Arg(0)))
 		f.fs.Usage()
 		return exitUsage
 	}
@@ -211,6 +211,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	default:
 		return runDaemon(ctx, logger, repos, parallel, f.runOnStart, runBackup)
 	}
+}
+
+// redactArg hides all of a misplaced URL but its scheme: it can be an input
+// with credentials or a ping URL, and nothing says which.
+func redactArg(arg string) string {
+	if scheme, _, ok := strings.Cut(arg, "://"); ok {
+		return scheme + "://xxxxx"
+	}
+	return arg
 }
 
 // flags holds a command's flags. A command defines only the flags it takes:
