@@ -3,12 +3,9 @@ package backup
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
-	"path/filepath"
 
 	"github.com/alexycodes/go-git-em/internal/config"
-	"github.com/alexycodes/go-git-em/internal/mirror"
 )
 
 // WouldCreate is the Status of a dry run where Run's would be Created.
@@ -27,40 +24,34 @@ type DryRunResult struct {
 func (j *Job) DryRun(ctx context.Context) (DryRunResult, error) {
 	ctx, cancel := j.withTimeout(ctx)
 	defer cancel()
-	git := *j.Git
-	git.SSHKey = j.Repo.SSHKey
-	log := j.logger()
+	s := j.session()
 
-	m := &mirror.Mirror{Path: filepath.Join(j.Repo.Output, MirrorDir), Git: &git}
-	all, oldURL, err := m.Upstream(ctx, j.Repo.Input)
+	all, oldURL, err := s.mirror.Upstream(ctx, s.repo.Input)
 	if oldURL != "" { // even if upstream can't be read, as for Run
-		log.WarnContext(ctx, "the input changed: a backup would point the mirror at it", "was", config.Redact(oldURL))
+		s.log.WarnContext(ctx, "the input changed: a backup would point the mirror at it", "was", config.Redact(oldURL))
 	}
 	if err != nil {
 		return DryRunResult{}, err
 	}
-	refs := without(all, j.excluded())
+	refs := without(all, s.exclude)
 	if len(refs) == 0 {
-		warnEmpty(ctx, log, all)
+		s.warnEmpty(ctx, all)
 		return DryRunResult{Status: Empty}, nil
 	}
 
-	dir := filepath.Join(j.Repo.Output, SnapshotsDir)
-	names, _, err := scan(dir)
+	names, _, err := scan(s.dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return DryRunResult{}, err
 	}
-	same := false
-	if len(names) > 0 {
-		if same, err = matches(ctx, &git, log, m.Path, filepath.Join(dir, names[len(names)-1]), refs); err != nil {
-			return DryRunResult{}, fmt.Errorf("check the newest snapshot: %w", err)
-		}
+	same, err := s.newestHolds(ctx, names, refs)
+	if err != nil {
+		return DryRunResult{}, err
 	}
 	res := DryRunResult{Status: Unchanged}
 	if !same {
 		res.Status = WouldCreate
 		names = append(names, "new") // sorts last, as the new snapshot's name would
 	}
-	res.WouldPrune = toDelete(names, j.Repo.Retention)
+	res.WouldPrune = toDelete(names, s.repo.Retention)
 	return res, nil
 }

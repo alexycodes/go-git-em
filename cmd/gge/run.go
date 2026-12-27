@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"runtime"
@@ -39,6 +41,9 @@ var logLevels = map[string]slog.Level{
 	"error": slog.LevelError,
 }
 
+// byLevel orders the names in logLevels, the most detailed first.
+func byLevel(a, b string) int { return cmp.Compare(logLevels[a], logLevels[b]) }
+
 // envPrefix starts the environment variable of each flag (envName).
 const envPrefix = "GGE_"
 
@@ -57,15 +62,83 @@ var commands = []command{
 // run is the whole program. It takes its arguments, environment and output
 // streams as parameters, so tests can call it directly.
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	f, code := parseArgs(args, getenv, stderr)
+	if f == nil {
+		return code
+	}
+	if f.cmd.name == "version" {
+		fmt.Fprintln(stdout, versionString())
+		return exitOK
+	}
+
+	logger := newLogger(stderr, logLevels[f.logLevel.value], f.logFormat.value, nil)
+	repos, file, code := loadConfig(ctx, logger, f, getenv)
+	if code != exitOK {
+		return code
+	}
+	logger = newLogger(stderr, logLevels[f.logLevel.value], f.logFormat.value, credentials(repos))
+	if f.cmd.name == "validate" {
+		warnNoSchedule(ctx, logger, repos, f.set[flagInput])
+	}
+
+	git := &gitcmd.Runner{}
+	gitVersion, err := git.Version(ctx)
+	if ctx.Err() != nil {
+		if f.cmd.name == "cron" {
+			return stopped(ctx, logger)
+		}
+		logger.ErrorContext(ctx, "interrupted")
+		return exitFail
+	}
+	if !gitUsable(ctx, logger, gitVersion, err) {
+		return exitUsage
+	}
+	if !backup.CanLock {
+		logger.WarnContext(ctx, "this system can't lock outputs: two go-git-em processes could use one at once")
+	}
+
+	parallel := resolveParallel(f.parallel.value, file)
+	job := func(repo config.Repository, log *slog.Logger) *backup.Job {
+		return &backup.Job{Repo: repo, Git: git, Log: log}
+	}
+	runBackup := func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.Result, error) {
+		return job(repo, log).Run(ctx)
+	}
+	switch f.cmd.name {
+	case "validate":
+		return printReport(ctx, logger, stdout, validateReport{Git: gitVersion, Config: filePath(file), Parallel: parallel, Repositories: repos})
+	case "backup":
+		if f.dryRun {
+			return runDryRun(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.DryRunResult, error) {
+				return job(repo, log).DryRun(ctx)
+			})
+		}
+		return runOnce(ctx, logger, repos, parallel, runBackup)
+	case "check":
+		return runCheck(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.CheckResult, error) {
+			return job(repo, log).Check(ctx, f.full)
+		})
+	case "cron":
+		return runDaemon(ctx, logger, repos, parallel, f.runOnStart, runBackup)
+	default:
+		logger.ErrorContext(ctx, "this command isn't implemented", "command", f.cmd.name)
+		return exitFail
+	}
+}
+
+// parseArgs reads the command and its flags, those set by variables included.
+// If there's nothing to run, it returns nil and the exit code, after printing
+// the help or a usage error.
+func parseArgs(args []string, getenv func(string) string, stderr io.Writer) (f *flags, code int) {
 	if len(args) == 0 {
 		usage(stderr)
-		return exitUsage
+		return nil, exitUsage
 	}
 	name, args := args[0], args[1:]
 	switch name {
 	case "-h", "-help", "--h", "--help":
 		usage(stderr)
-		return exitOK
+		return nil, exitOK
 	case "-version", "--version":
 		name = "version"
 	}
@@ -78,139 +151,32 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 			fmt.Fprintf(stderr, "unknown command %q\n", redactArg(name))
 		}
 		usage(stderr)
-		return exitUsage
+		return nil, exitUsage
 	}
 
-	f := newFlags(commands[i], stderr)
-	if err := f.fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return exitOK
-		}
-		return exitUsage // the flag package has already printed the error and usage
+	f = newFlags(commands[i], stderr)
+	if err := f.fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return nil, exitOK
+	} else if err != nil {
+		return nil, exitUsage // the flag package has already printed the error and usage
 	}
 	if f.fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "unexpected argument %q\n", redactArg(f.fs.Arg(0)))
 		f.fs.Usage()
-		return exitUsage
+		return nil, exitUsage
 	}
-
-	if name == "version" {
-		fmt.Fprintln(stdout, versionString())
-		return exitOK
-	}
-
 	if err := errors.Join(setFromEnv(f.fs, getenv), setFromEnv(f.varsOnly, getenv)); err != nil {
 		fmt.Fprintln(stderr, err)
-		return exitUsage
+		return nil, exitUsage
 	}
-	set := make(map[string]bool) // flags set on the command line or by their variable
 	for _, fs := range []*flag.FlagSet{f.fs, f.varsOnly} {
-		fs.Visit(func(fl *flag.Flag) { set[fl.Name] = true })
+		fs.Visit(func(fl *flag.Flag) { f.set[fl.Name] = true })
 	}
-	if err := checkFlagCombinations(f, set); err != nil {
+	if err := checkFlagCombinations(f); err != nil {
 		fmt.Fprintln(stderr, err)
-		return exitUsage
+		return nil, exitUsage
 	}
-
-	logger := newLogger(stderr, logLevels[f.logLevel.value], f.logFormat.value, nil)
-
-	wd, err := os.Getwd()
-	if err != nil {
-		logger.ErrorContext(ctx, "can't get the current directory", "err", err)
-		return exitFail
-	}
-	home := getenv("HOME")
-	if home == "" && runtime.GOOS == "windows" {
-		home = getenv("USERPROFILE")
-	}
-	opts := config.Options{Cron: name == "cron", Offline: name == "check", WorkDir: wd, Home: home}
-	if set["ssh-key"] {
-		opts.SSHKey, opts.SSHKeyLabel = f.sshKey, f.label("ssh-key")
-	}
-	if set["input"] {
-		opts.Input = &config.Repo{Input: f.input, Output: f.output}
-		if set["schedule"] {
-			opts.Input.Schedule = f.schedule
-		}
-		if set["retention"] {
-			opts.Input.Retention = &f.retention
-		}
-		opts.Input.Ping = f.ping
-	}
-	var file *config.File
-	if path, byDefault := configPath(f.config, set); path != "" {
-		if file, err = config.Load(path); err != nil {
-			logConfigError(ctx, logger, err)
-			return exitUsage
-		}
-		if byDefault {
-			logger.InfoContext(ctx, "using the config file in the current directory", "config", file.Path)
-		}
-	}
-	repos, err := config.Resolve(file, opts)
-	if err != nil {
-		logConfigError(ctx, logger, err)
-		return exitUsage
-	}
-	logger = newLogger(stderr, logLevels[f.logLevel.value], f.logFormat.value, credentials(repos))
-	if name == "validate" {
-		for i, repo := range repos {
-			switch {
-			case repo.Schedule != "":
-			case opts.Input != nil && i == len(repos)-1: // the --input repository
-				repoLogger(logger, repo).WarnContext(ctx, "no schedule: the cron command needs one, such as with --schedule")
-			default:
-				repoLogger(logger, repo).WarnContext(ctx, "no schedule: the cron command needs one")
-			}
-		}
-	}
-
-	git := &gitcmd.Runner{}
-	gitVersion, err := git.Version(ctx)
-	if ctx.Err() != nil {
-		if name == "cron" {
-			return stopped(ctx, logger)
-		}
-		logger.ErrorContext(ctx, "interrupted")
-		return exitFail
-	}
-	if err != nil {
-		logger.ErrorContext(ctx, "go-git-em needs git on PATH", "err", err)
-		return exitUsage
-	}
-	logger.InfoContext(ctx, "found git", "version", gitVersion)
-	switch old, known := gitcmd.TooOld(gitVersion); {
-	case old:
-		logger.ErrorContext(ctx, "go-git-em needs a newer git", "version", gitVersion, "minimum", gitcmd.MinVersion)
-		return exitUsage
-	case !known:
-		logger.WarnContext(ctx, "can't tell whether git is new enough", "version", gitVersion, "minimum", gitcmd.MinVersion)
-	}
-	if !backup.CanLock {
-		logger.WarnContext(ctx, "this system can't lock outputs: two go-git-em processes could use one at once")
-	}
-
-	parallel := resolveParallel(f.parallel.value, file)
-	runBackup := func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.Result, error) {
-		return (&backup.Job{Repo: repo, Git: git, Log: log}).Run(ctx)
-	}
-	switch name {
-	case "validate":
-		return printReport(ctx, logger, stdout, validateReport{Git: gitVersion, Config: filePath(file), Parallel: parallel, Repositories: repos})
-	case "backup":
-		if f.dryRun {
-			return runDryRun(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.DryRunResult, error) {
-				return (&backup.Job{Repo: repo, Git: git, Log: log}).DryRun(ctx)
-			})
-		}
-		return runOnce(ctx, logger, repos, parallel, runBackup)
-	case "check":
-		return runCheck(ctx, logger, repos, parallel, func(ctx context.Context, repo config.Repository, log *slog.Logger) (backup.CheckResult, error) {
-			return (&backup.Job{Repo: repo, Git: git, Log: log}).Check(ctx, f.full)
-		})
-	default:
-		return runDaemon(ctx, logger, repos, parallel, f.runOnStart, runBackup)
-	}
+	return f, exitOK
 }
 
 // redactArg hides all of a misplaced URL but its scheme: it can be an input
@@ -222,11 +188,99 @@ func redactArg(arg string) string {
 	return arg
 }
 
+// loadConfig returns the repositories that the flags and the config file give,
+// and the file, or nil if there's none. If they're wrong, it logs why, and
+// returns no repository and the exit code.
+func loadConfig(ctx context.Context, logger *slog.Logger, f *flags, getenv func(string) string) (repos []config.Repository, file *config.File, code int) {
+	wd, err := os.Getwd()
+	if err != nil {
+		logger.ErrorContext(ctx, "can't get the current directory", "err", err)
+		return nil, nil, exitFail
+	}
+	home := getenv("HOME")
+	if home == "" && runtime.GOOS == "windows" {
+		home = getenv("USERPROFILE")
+	}
+	opts := config.Options{Cron: f.cmd.name == "cron", Offline: f.cmd.name == "check", WorkDir: wd, Home: home}
+	if f.set[flagSSHKey] {
+		opts.SSHKey, opts.SSHKeyLabel = f.sshKey, f.label(flagSSHKey)
+	}
+	if f.set[flagInput] {
+		opts.Input = &config.Repo{Input: f.input, Output: f.output}
+		if f.set[flagSchedule] {
+			opts.Input.Schedule = f.schedule
+		}
+		if f.set[flagRetention] {
+			opts.Input.Retention = &f.retention
+		}
+		opts.Input.Ping = f.ping
+	}
+	if path, byDefault := configPath(f); path != "" {
+		if file, err = config.Load(path); err != nil {
+			logConfigError(ctx, logger, err)
+			return nil, nil, exitUsage
+		}
+		if byDefault {
+			logger.InfoContext(ctx, "using the config file in the current directory", "config", file.Path)
+		}
+	}
+	if repos, err = config.Resolve(file, opts); err != nil {
+		logConfigError(ctx, logger, err)
+		return nil, nil, exitUsage
+	}
+	return repos, file, exitOK
+}
+
+// warnNoSchedule warns about each repository that the cron command would
+// refuse. The --input repository, if there's one, is the last.
+func warnNoSchedule(ctx context.Context, logger *slog.Logger, repos []config.Repository, input bool) {
+	for i, repo := range repos {
+		switch {
+		case repo.Schedule != "":
+		case input && i == len(repos)-1:
+			repoLogger(logger, repo).WarnContext(ctx, "no schedule: the cron command needs one, such as with --schedule")
+		default:
+			repoLogger(logger, repo).WarnContext(ctx, "no schedule: the cron command needs one")
+		}
+	}
+}
+
+// gitUsable reports whether git runs and is new enough, given what
+// Runner.Version returned, and logs what it finds.
+func gitUsable(ctx context.Context, logger *slog.Logger, version string, err error) bool {
+	if err != nil {
+		logger.ErrorContext(ctx, "go-git-em needs git on PATH", "err", err)
+		return false
+	}
+	logger.InfoContext(ctx, "found git", "version", version)
+	switch old, known := gitcmd.TooOld(version); {
+	case old:
+		logger.ErrorContext(ctx, "go-git-em needs a newer git", "version", version, "minimum", gitcmd.MinVersion)
+		return false
+	case !known:
+		logger.WarnContext(ctx, "can't tell whether git is new enough", "version", version, "minimum", gitcmd.MinVersion)
+	}
+	return true
+}
+
+// The flags whose names the code also needs outside newFlags.
+const (
+	flagInput     = "input"
+	flagOutput    = "output"
+	flagSchedule  = "schedule"
+	flagRetention = "retention"
+	flagSSHKey    = "ssh-key"
+	flagPing      = "ping"
+	flagDryRun    = "dry-run"
+)
+
 // flags holds a command's flags. A command defines only the flags it takes:
 // the others keep their defaults.
 type flags struct {
+	cmd                                     command
 	fs                                      *flag.FlagSet
-	varsOnly                                *flag.FlagSet // set by their variables, but not on the command line
+	varsOnly                                *flag.FlagSet   // set by their variables, but not on the command line
+	set                                     map[string]bool // the names of those set on the command line or by their variable
 	config, input, output, schedule, sshKey string
 	ping                                    string
 	retention                               int
@@ -238,22 +292,24 @@ type flags struct {
 // newFlags defines cmd's flags, which print their errors and usage to w.
 func newFlags(cmd command, w io.Writer) *flags {
 	f := &flags{
+		cmd:        cmd,
+		set:        make(map[string]bool),
 		fs:         flag.NewFlagSet("go-git-em "+cmd.name, flag.ContinueOnError),
 		varsOnly:   flag.NewFlagSet("", flag.ContinueOnError),
 		parallel:   minIntFlag{min: 1},
 		runOnStart: true,
-		logLevel:   choiceFlag{value: "info", choices: []string{"debug", "info", "warn", "error"}},
+		logLevel:   choiceFlag{value: "info", choices: slices.SortedFunc(maps.Keys(logLevels), byLevel)},
 		logFormat:  choiceFlag{value: "text", choices: []string{"text", "json"}},
 	}
 	fs := f.fs
 	fs.SetOutput(w)
-	fs.Usage = func() { commandUsage(f, cmd) }
+	fs.Usage = func() { commandUsage(f) }
 	if cmd.name == "version" {
 		return f
 	}
 	fs.StringVar(&f.config, "config", "", "path to the YAML config file (default: "+config.DefaultFile+" in the current directory, if it's there and --input isn't given)")
-	fs.StringVar(&f.input, "input", "", "add a repository: its URL or local path (needs --output)")
-	fs.StringVar(&f.output, "output", "", "output directory for the --input repository")
+	fs.StringVar(&f.input, flagInput, "", "add a repository: its URL or local path (needs --output)")
+	fs.StringVar(&f.output, flagOutput, "", "output directory for the --input repository")
 	// validate --schedule or --parallel would read as how to run the
 	// validation. It reads their variables, to print what the others would use.
 	settings := fs
@@ -261,12 +317,12 @@ func newFlags(cmd command, w io.Writer) *flags {
 		settings = f.varsOnly
 	}
 	if cmd.name == "cron" || cmd.name == "validate" { // backup and check ignore schedules
-		settings.StringVar(&f.schedule, "schedule", "", "cron schedule for the --input repository (default: defaults.schedule)")
+		settings.StringVar(&f.schedule, flagSchedule, "", "cron schedule for the --input repository (default: defaults.schedule)")
 	}
 	if cmd.name != "check" { // check neither prunes nor connects
-		settings.IntVar(&f.retention, "retention", 0, "snapshots to keep for the --input repository, 0 for all (default: defaults.retention, else all)")
-		settings.StringVar(&f.sshKey, "ssh-key", "", "private key file for ssh inputs; replaces defaults.ssh_key")
-		settings.StringVar(&f.ping, "ping", "", "http or https URL to call after each successful backup of the --input repository")
+		settings.IntVar(&f.retention, flagRetention, 0, "snapshots to keep for the --input repository, 0 for all (default: defaults.retention, else all)")
+		settings.StringVar(&f.sshKey, flagSSHKey, "", "private key file for ssh inputs; replaces defaults.ssh_key")
+		settings.StringVar(&f.ping, flagPing, "", "http or https URL to call after each successful backup of the --input repository")
 	}
 	parallelDefault := fmt.Sprintf(" (default: the config file's parallel, else %d)", config.DefaultParallel)
 	if cmd.name == "check" {
@@ -276,12 +332,12 @@ func newFlags(cmd command, w io.Writer) *flags {
 		settings.Var(&f.parallel, "parallel", "maximum number of backups running at once"+parallelDefault)
 	}
 	if cmd.name == "backup" {
-		fs.BoolVar(&f.dryRun, "dry-run", false, "contact each repository and say what a backup would do now, without backing up or deleting anything")
+		fs.BoolVar(&f.dryRun, flagDryRun, false, "contact each repository and say what a backup would do now, without backing up or deleting anything")
 	}
 	if cmd.name == "cron" {
 		fs.BoolVar(&f.runOnStart, "run-on-start", true, "back up every repository at startup")
 		// Read only to be refused if true (checkFlagCombinations).
-		f.varsOnly.BoolVar(&f.dryRun, "dry-run", false, "")
+		f.varsOnly.BoolVar(&f.dryRun, flagDryRun, false, "")
 	}
 	fs.Var(&f.logLevel, "log-level", "log level: "+f.logLevel.list())
 	fs.Var(&f.logFormat, "log-format", "log format: "+f.logFormat.list())
@@ -291,9 +347,9 @@ func newFlags(cmd command, w io.Writer) *flags {
 // configPath returns the config file to read, or "": --config, else the
 // default file in the current directory if it's there and --input isn't set,
 // which byDefault reports. An empty --config counts as unset.
-func configPath(flagValue string, set map[string]bool) (path string, byDefault bool) {
-	if flagValue != "" || set["input"] {
-		return flagValue, false
+func configPath(f *flags) (path string, byDefault bool) {
+	if f.config != "" || f.set[flagInput] {
+		return f.config, false
 	}
 	// Lstat, so that a broken symlink is reported rather than taken for no file.
 	if _, err := os.Lstat(config.DefaultFile); errors.Is(err, os.ErrNotExist) {
@@ -364,12 +420,12 @@ func usage(w io.Writer) {
 // flagLine matches the start of each flag in PrintDefaults' output.
 var flagLine = regexp.MustCompile(`(?m)^  -`)
 
-// commandUsage prints cmd's flags, and how to set them with environment
-// variables.
-func commandUsage(f *flags, cmd command) {
+// commandUsage prints the flags of f's command, and how to set them with
+// environment variables.
+func commandUsage(f *flags) {
 	fs := f.fs
 	w := fs.Output()
-	fmt.Fprintf(w, "Usage of go-git-em %s: %s.\n", cmd.name, cmd.summary)
+	fmt.Fprintf(w, "Usage of go-git-em %s: %s.\n", f.cmd.name, f.cmd.summary)
 	var defaults strings.Builder
 	fs.SetOutput(&defaults)
 	fs.PrintDefaults()
@@ -381,7 +437,7 @@ func commandUsage(f *flags, cmd command) {
 	fmt.Fprintf(w, "\n%s\nEach flag can also be set with an environment variable: %s, then the\n"+
 		"flag's name in capitals with _ for -, such as %sLOG_LEVEL. A flag on the\n"+
 		"command line wins over its variable.\n", flagLine.ReplaceAllString(defaults.String(), "  --"), envPrefix, envPrefix)
-	if cmd.name == "validate" {
+	if f.cmd.name == "validate" {
 		var names []string
 		f.varsOnly.VisitAll(func(fl *flag.Flag) { names = append(names, envName(fl.Name)) })
 		fmt.Fprintf(w, "\nThese variables of the other commands' flags count too:\n%s.\n", strings.Join(names, ", "))
@@ -428,18 +484,18 @@ func setFromEnv(fs *flag.FlagSet, getenv func(string) string) error {
 // checkFlagCombinations checks that --input and --output come together, that
 // --schedule, --retention and --ping come with them, and that the cron command
 // isn't asked for a dry run.
-func checkFlagCombinations(f *flags, set map[string]bool) error {
+func checkFlagCombinations(f *flags) error {
 	var errs []error
 	// Ignoring the variable, as those of other flags a command doesn't take,
 	// would back up and delete old snapshots although a dry run was asked for.
-	if f.dryRun && f.varsOnly.Lookup("dry-run") != nil {
-		errs = append(errs, fmt.Errorf("%s is set, but only the backup command has a dry run", f.label("dry-run")))
+	if f.dryRun && f.varsOnly.Lookup(flagDryRun) != nil {
+		errs = append(errs, fmt.Errorf("%s is set, but only the backup command has a dry run", f.label(flagDryRun)))
 	}
-	if set["input"] && !set["output"] {
+	if f.set[flagInput] && !f.set[flagOutput] {
 		errs = append(errs, errors.New("--input needs --output"))
 	}
-	for _, name := range []string{"output", "schedule", "retention", "ping"} {
-		if set[name] && !set["input"] {
+	for _, name := range []string{flagOutput, flagSchedule, flagRetention, flagPing} {
+		if f.set[name] && !f.set[flagInput] {
 			errs = append(errs, fmt.Errorf("%s needs --input: it applies only to the --input repository", f.label(name)))
 		}
 	}

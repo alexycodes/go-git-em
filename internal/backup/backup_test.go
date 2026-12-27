@@ -336,13 +336,12 @@ func TestRunInputChangedFetchFails(t *testing.T) {
 	}
 }
 
-func TestMatchesTimeout(t *testing.T) {
+func TestNewestHoldsTimeout(t *testing.T) {
 	e := newEnv(t)
 	name := e.run(t, Created).Snapshot
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	path := filepath.Join(e.job.Repo.Output, SnapshotsDir, name)
-	if _, err := matches(ctx, e.git, e.job.Log, filepath.Join(e.job.Repo.Output, MirrorDir), path, nil); !errors.Is(err, context.Canceled) {
+	if _, err := e.job.session().newestHolds(ctx, []string{name}, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v, want context.Canceled", err)
 	}
 	if strings.Contains(e.log.String(), "can't read") {

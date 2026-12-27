@@ -77,115 +77,160 @@ type Job struct {
 	Log  *slog.Logger     // for warnings, and Check's findings; nil discards them
 }
 
+// session is what a run, a dry run or a check works with.
+type session struct {
+	repo    config.Repository
+	git     *gitcmd.Runner // with repo's ssh key
+	now     func() time.Time
+	log     *slog.Logger
+	mirror  *mirror.Mirror
+	dir     string   // the snapshots' directory
+	exclude []string // the prefixes of the refs that snapshots leave out
+}
+
+func (j *Job) session() *session {
+	git := *j.Git
+	git.SSHKey = j.Repo.SSHKey
+	now, log := j.Now, j.Log
+	if now == nil {
+		now = time.Now
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	return &session{
+		repo:    j.Repo,
+		git:     &git,
+		now:     now,
+		log:     log,
+		mirror:  &mirror.Mirror{Path: filepath.Join(j.Repo.Output, MirrorDir), Git: &git},
+		dir:     filepath.Join(j.Repo.Output, SnapshotsDir),
+		exclude: excluded(j.Repo),
+	}
+}
+
 // Run runs one backup within the repository's timeout. A run that fails
 // before its snapshot is complete deletes no snapshot, so the older ones keep
 // what upstream may have just lost.
 func (j *Job) Run(ctx context.Context) (Result, error) {
 	ctx, cancel := j.withTimeout(ctx)
 	defer cancel()
-	git := *j.Git
-	git.SSHKey = j.Repo.SSHKey
-	log := j.logger()
+	s := j.session()
 
-	dir := filepath.Join(j.Repo.Output, SnapshotsDir)
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+	if err := os.MkdirAll(s.dir, 0o777); err != nil {
 		return Result{}, err
 	}
 	// Another process on this output would remove this run's temporary files,
 	// and race it on the mirror and the snapshots.
-	unlock, locked, err := j.lock(ctx, log)
+	unlock, locked, err := s.lock(ctx)
 	if err != nil {
 		return Result{}, err
 	}
 	defer unlock()
-	names, temps, err := scan(dir)
+	names, temps, err := scan(s.dir)
 	if err != nil {
 		return Result{}, err
 	}
 	// Leftovers take space, and one could block a retry under the same name.
-	if err := errors.Join(removeAll(dir, temps), os.RemoveAll(filepath.Join(j.Repo.Output, TestRestoreDir))); err != nil {
-		log.WarnContext(ctx, "can't remove a temporary file", "err", err)
+	if err := errors.Join(removeAll(s.dir, temps), os.RemoveAll(s.restoreDir())); err != nil {
+		s.log.WarnContext(ctx, "can't remove a temporary file", "err", err)
 	}
 
-	m := &mirror.Mirror{Path: filepath.Join(j.Repo.Output, MirrorDir), Git: &git}
-	// A git killed in its work, by the wait delay or as Git for Windows is by
-	// a stop, leaves lock files that make every later run fail. Only the
-	// output's lock rules out another go-git-em's git.
+	// Only the output's lock rules out another go-git-em's git.
 	if locked {
-		removed, err := m.RemoveStaleLocks(time.Now().Add(-staleLock))
-		if len(removed) > 0 {
-			// A fetch killed while it updates many refs leaves a lock for each.
-			log.WarnContext(ctx, "removed lock files that a killed git left in the mirror", "count", len(removed), "files", strings.Join(removed[:min(len(removed), 5)], " "))
-		}
-		if err != nil {
-			log.WarnContext(ctx, "can't remove lock files that git left in the mirror", "err", err)
-		}
+		s.removeStaleLocks(ctx)
 	}
-	cloned, oldURL, err := m.Sync(ctx, j.Repo.Input)
-	if oldURL != "" { // even if the fetch then failed: the mirror now has the new URL
-		log.WarnContext(ctx, "the input changed: the mirror now fetches from it", "was", config.Redact(oldURL))
+	if err := s.updateMirror(ctx); err != nil {
+		return Result{}, err
 	}
-	if err != nil {
-		return Result{}, fmt.Errorf("update the mirror: %w", err)
-	}
-	// A fresh clone already has upstream's default branch. Otherwise, HEAD only
-	// has to catch up eventually: the next run can do it.
-	if !cloned {
-		if err := m.FollowHead(ctx); err != nil {
-			log.WarnContext(ctx, "can't read upstream's default branch", "err", err)
-		}
-	}
-	all, err := m.Fingerprint(ctx)
+	all, err := s.mirror.Fingerprint(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("read the mirror's refs: %w", err)
 	}
-	exclude := j.excluded()
-	refs := without(all, exclude)
+	refs := without(all, s.exclude)
 	if len(refs) == 0 {
 		// No retention either: when upstream has lost everything, the
 		// snapshots are all that's left of it.
-		warnEmpty(ctx, log, all)
+		s.warnEmpty(ctx, all)
 		return Result{Status: Empty}, nil
 	}
 
-	var res Result
-	same := false
-	if len(names) > 0 {
-		if same, err = matches(ctx, &git, log, m.Path, filepath.Join(dir, names[len(names)-1]), refs); err != nil {
-			return Result{}, fmt.Errorf("check the newest snapshot: %w", err)
-		}
+	same, err := s.newestHolds(ctx, names, refs)
+	if err != nil {
+		return Result{}, err
 	}
-	if same {
-		res.Status = Unchanged
-	} else {
-		name, err := j.snapshot(ctx, &git, log, m, dir, names, refs, exclude)
-		if name != "" {
-			res = Result{Status: Created, Snapshot: name}
-			names = append(names, name)
+	res := Result{Status: Unchanged}
+	if !same {
+		name, err := s.snapshot(ctx, names, refs)
+		if name == "" {
+			return Result{}, err
 		}
+		res = Result{Status: Created, Snapshot: name}
 		if err != nil {
 			return res, err
 		}
-		switch lfs, err := m.UsesLFS(ctx); {
-		case err != nil:
-			log.WarnContext(ctx, "can't tell whether the repository uses Git LFS", "err", err)
-		case lfs:
-			log.WarnContext(ctx, "the repository uses Git LFS: the snapshot holds only the LFS pointer files, not their content")
-		}
+		names = append(names, name)
+		s.warnLFS(ctx)
 	}
 
 	// Unchanged runs apply retention too, so that a lower retention takes
 	// effect without waiting for an upstream change.
 	var pruneErr error
-	res.Pruned, pruneErr = prune(dir, names, j.Repo.Retention)
+	res.Pruned, pruneErr = prune(s.dir, names, s.repo.Retention)
 	// The snapshot is safe by now, so a failed gc is only worth a warning.
-	if err := m.Housekeep(ctx); err != nil {
-		log.WarnContext(ctx, "git gc failed", "err", err)
+	if err := s.mirror.Housekeep(ctx); err != nil {
+		s.log.WarnContext(ctx, "git gc failed", "err", err)
 	}
 	if pruneErr != nil {
 		return res, fmt.Errorf("retention: %w", pruneErr)
 	}
 	return res, nil
+}
+
+// restoreDir is where a snapshot's test restore goes.
+func (s *session) restoreDir() string { return filepath.Join(s.repo.Output, TestRestoreDir) }
+
+// removeStaleLocks removes the lock files that make every later run fail. A
+// git killed in its work, by the wait delay or as Git for Windows is by a stop,
+// leaves them. No other process may be using the mirror.
+func (s *session) removeStaleLocks(ctx context.Context) {
+	removed, err := s.mirror.RemoveStaleLocks(time.Now().Add(-staleLock))
+	if len(removed) > 0 {
+		// A fetch killed while it updates many refs leaves a lock for each.
+		s.log.WarnContext(ctx, "removed lock files that a killed git left in the mirror", "count", len(removed), "files", strings.Join(removed[:min(len(removed), 5)], " "))
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "can't remove lock files that git left in the mirror", "err", err)
+	}
+}
+
+// updateMirror brings the mirror up to date with upstream, or clones it.
+func (s *session) updateMirror(ctx context.Context) error {
+	cloned, oldURL, err := s.mirror.Sync(ctx, s.repo.Input)
+	if oldURL != "" { // even if the fetch then failed: the mirror now has the new URL
+		s.log.WarnContext(ctx, "the input changed: the mirror now fetches from it", "was", config.Redact(oldURL))
+	}
+	if err != nil {
+		return fmt.Errorf("update the mirror: %w", err)
+	}
+	// A fresh clone already has upstream's default branch. Otherwise, HEAD only
+	// has to catch up eventually: the next run can do it.
+	if !cloned {
+		if err := s.mirror.FollowHead(ctx); err != nil {
+			s.log.WarnContext(ctx, "can't read upstream's default branch", "err", err)
+		}
+	}
+	return nil
+}
+
+// warnLFS warns if the repository uses Git LFS, whose files aren't backed up.
+func (s *session) warnLFS(ctx context.Context) {
+	switch lfs, err := s.mirror.UsesLFS(ctx); {
+	case err != nil:
+		s.log.WarnContext(ctx, "can't tell whether the repository uses Git LFS", "err", err)
+	case lfs:
+		s.log.WarnContext(ctx, "the repository uses Git LFS: the snapshot holds only the LFS pointer files, not their content")
+	}
 }
 
 // reviewRefs are the prefixes of the forges' review refs: pull requests on
@@ -196,11 +241,11 @@ func (j *Job) Run(ctx context.Context) (Result, error) {
 // effect at the next run, with nothing to fetch again.
 var reviewRefs = []string{"refs/pull/", "refs/merge-requests/", "refs/pull-requests/"}
 
-// excluded returns the prefixes of the refs that snapshots leave out. The
-// fingerprint and git bundle create must leave out the same refs, or the check
-// that the snapshot holds the fingerprint fails.
-func (j *Job) excluded() []string {
-	if j.Repo.PullRequests {
+// excluded returns the prefixes of the refs that repo's snapshots leave out.
+// The fingerprint and git bundle create must leave out the same refs, or the
+// check that the snapshot holds the fingerprint fails.
+func excluded(repo config.Repository) []string {
+	if repo.PullRequests {
 		return nil
 	}
 	return reviewRefs
@@ -218,11 +263,11 @@ func without(refs, exclude []string) []string {
 
 // warnEmpty warns that there's nothing to snapshot, given all of upstream's
 // refs: none, or only those that snapshots leave out.
-func warnEmpty(ctx context.Context, log *slog.Logger, all []string) {
+func (s *session) warnEmpty(ctx context.Context, all []string) {
 	if len(all) == 0 {
-		log.WarnContext(ctx, "upstream has no refs: no snapshot")
+		s.log.WarnContext(ctx, "upstream has no refs: no snapshot")
 	} else {
-		log.WarnContext(ctx, "upstream has only pull request refs, and pull_requests is false: no snapshot")
+		s.log.WarnContext(ctx, "upstream has only pull request refs, and pull_requests is false: no snapshot")
 	}
 }
 
@@ -234,39 +279,37 @@ func (j *Job) withTimeout(ctx context.Context) (context.Context, context.CancelF
 	return ctx, func() {}
 }
 
-// logger returns Log, or a logger that discards.
-func (j *Job) logger() *slog.Logger {
-	if j.Log == nil {
-		return slog.New(slog.DiscardHandler)
-	}
-	return j.Log
-}
-
 // lock locks the output, which must exist, until unlock. locked is false
 // where files can't be locked, which lock warns about, and a run then goes on
 // unlocked.
-func (j *Job) lock(ctx context.Context, log *slog.Logger) (unlock func(), locked bool, err error) {
-	switch unlock, err := lockOutput(filepath.Join(j.Repo.Output, LockFile)); {
+func (s *session) lock(ctx context.Context) (unlock func(), locked bool, err error) {
+	switch unlock, err := lockOutput(filepath.Join(s.repo.Output, LockFile)); {
 	case err == nil:
 		return unlock, CanLock, nil
 	case errors.Is(err, errNoLocks):
-		log.WarnContext(ctx, "can't lock the output: two go-git-em processes could use it at once", "err", err)
+		s.log.WarnContext(ctx, "can't lock the output: two go-git-em processes could use it at once", "err", err)
 		return func() {}, false, nil
 	default:
 		return nil, false, fmt.Errorf("lock the output: %w", err)
 	}
 }
 
-// matches reports whether the snapshot at path holds exactly refs, intact. A
-// snapshot whose refs can't be read, or that is damaged, doesn't, so a new one
-// is due.
-func matches(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, repo, path string, refs []string) (bool, error) {
-	heads, err := bundle.Heads(ctx, git, repo, path)
+// newestHolds reports whether the newest of the snapshots names, if any, holds
+// exactly refs, intact. One whose refs can't be read, or that is damaged,
+// doesn't, so a new one is due. The error is ctx's.
+func (s *session) newestHolds(ctx context.Context, names, refs []string) (bool, error) {
+	if len(names) == 0 {
+		return false, nil
+	}
+	newest := names[len(names)-1]
+	path := filepath.Join(s.dir, newest)
+	stopped := func() error { return fmt.Errorf("check the newest snapshot: %w", ctx.Err()) }
+	heads, err := bundle.Heads(ctx, s.git, s.mirror.Path, path)
 	if ctx.Err() != nil {
-		return false, ctx.Err() // not the snapshot's fault
+		return false, stopped() // not the snapshot's fault
 	}
 	if err != nil {
-		log.WarnContext(ctx, "can't read the newest snapshot's refs: a new one is due", "snapshot", filepath.Base(path), "err", err)
+		s.log.WarnContext(ctx, "can't read the newest snapshot's refs: a new one is due", "snapshot", newest, "err", err)
 		return false, nil
 	}
 	if !slices.Equal(heads, refs) {
@@ -276,42 +319,26 @@ func matches(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, repo, pa
 	// would go unnoticed for as long as upstream doesn't change.
 	err = bundle.CheckFile(ctx, path)
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return false, stopped()
 	}
 	if err != nil {
-		log.WarnContext(ctx, "the newest snapshot is damaged: a new one is due", "snapshot", filepath.Base(path), "err", err)
+		s.log.WarnContext(ctx, "the newest snapshot is damaged: a new one is due", "snapshot", newest, "err", err)
 		return false, nil
 	}
 	return true, nil
 }
 
-// snapshot writes a snapshot of the mirror m into dir, which holds the
-// snapshots names, and returns its file name. The snapshot must hold exactly
-// refs: the mirror's, but those under the exclude prefixes. It writes to a
-// temporary file first, so that only a complete snapshot that passed its
-// checks gets a snapshot's name. Once the snapshot has its name, snapshot
-// returns it, even with an error.
-func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, m *mirror.Mirror, dir string, names, refs, exclude []string) (string, error) {
-	now := j.Now
-	if now == nil {
-		now = time.Now
+// snapshot writes a snapshot of the mirror, next to the snapshots names, and
+// returns its file name. The snapshot must hold exactly refs: the mirror's, but
+// those that snapshots leave out. It writes to a temporary file first, so that
+// only a complete snapshot that passed its checks gets a snapshot's name. Once
+// the snapshot has its name, snapshot returns it, even with an error.
+func (s *session) snapshot(ctx context.Context, names, refs []string) (string, error) {
+	name, err := s.newName(ctx, names)
+	if err != nil {
+		return "", err
 	}
-	name := snapshotName(now())
-	// Retention keeps the latest names, so a new snapshot must sort last even
-	// if the clock went back, or a snapshot was named in the future.
-	if len(names) > 0 && name <= names[len(names)-1] {
-		newest := names[len(names)-1]
-		t, err := time.Parse(nameLayout, strings.TrimSuffix(newest, ".bundle"))
-		if err != nil {
-			return "", err
-		}
-		name = snapshotName(t.Add(time.Millisecond))
-		if !isSnapshot(name) {
-			return "", fmt.Errorf("can't name a snapshot after %s", newest)
-		}
-		log.WarnContext(ctx, "the clock is behind the newest snapshot: naming this one just after it", "newest", newest, "snapshot", name)
-	}
-	path := filepath.Join(dir, name)
+	path := filepath.Join(s.dir, name)
 	// os.Rename replaces an existing file. Only another process using the
 	// same output could race this check, where the output's lock can't keep it
 	// out.
@@ -321,13 +348,13 @@ func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger
 		return "", err
 	}
 
-	tmp := filepath.Join(dir, "."+name+".tmp")
-	err := writeSnapshot(ctx, git, m.Path, tmp, refs, exclude)
-	if err == nil && j.Repo.TestRestore {
-		err = testRestore(ctx, git, log, tmp, filepath.Join(j.Repo.Output, TestRestoreDir))
+	tmp := filepath.Join(s.dir, "."+name+".tmp")
+	err = s.writeSnapshot(ctx, tmp, refs)
+	if err == nil && s.repo.TestRestore {
+		err = s.testRestore(ctx, tmp)
 	}
 	if err != nil {
-		err = blameMirror(ctx, m, err)
+		err = s.blameMirror(ctx, err)
 	} else {
 		err = os.Rename(tmp, path)
 	}
@@ -336,23 +363,46 @@ func (j *Job) snapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger
 		return "", err
 	}
 	// Retention deletes older snapshots next: the new one must survive a crash.
-	if err := syncDir(dir); err != nil && !unsupported(err) {
-		return name, fmt.Errorf("flush %s: %w", dir, err)
+	if err := syncDir(s.dir); err != nil && !unsupported(err) {
+		return name, fmt.Errorf("flush %s: %w", s.dir, err)
 	}
 	return name, nil
 }
 
-func writeSnapshot(ctx context.Context, git *gitcmd.Runner, repo, path string, refs, exclude []string) error {
-	if err := bundle.Create(ctx, git, repo, path, exclude); err != nil {
+// newName returns a new snapshot's file name, for the current time. Retention
+// keeps the latest names, so it must sort after those in names even if the
+// clock went back, or a snapshot was named in the future.
+func (s *session) newName(ctx context.Context, names []string) (string, error) {
+	name := snapshotName(s.now())
+	if len(names) == 0 || name > names[len(names)-1] {
+		return name, nil
+	}
+	newest := names[len(names)-1]
+	t, err := time.Parse(nameLayout, strings.TrimSuffix(newest, ".bundle"))
+	if err != nil {
+		return "", err
+	}
+	name = snapshotName(t.Add(time.Millisecond))
+	if !isSnapshot(name) {
+		return "", fmt.Errorf("can't name a snapshot after %s", newest)
+	}
+	s.log.WarnContext(ctx, "the clock is behind the newest snapshot: naming this one just after it", "newest", newest, "snapshot", name)
+	return name, nil
+}
+
+// writeSnapshot writes a snapshot to path, and checks it.
+func (s *session) writeSnapshot(ctx context.Context, path string, refs []string) error {
+	repo := s.mirror.Path
+	if err := bundle.Create(ctx, s.git, repo, path, s.exclude); err != nil {
 		return fmt.Errorf("create the snapshot: %w", err)
 	}
 	if err := syncFile(path); err != nil {
 		return err
 	}
-	if err := bundle.Verify(ctx, git, repo, path); err != nil {
+	if err := bundle.Verify(ctx, s.git, repo, path); err != nil {
 		return fmt.Errorf("verify the snapshot: %w", err)
 	}
-	heads, err := bundle.Heads(ctx, git, repo, path)
+	heads, err := bundle.Heads(ctx, s.git, repo, path)
 	if err != nil {
 		return fmt.Errorf("read the snapshot's refs: %w", err)
 	}
@@ -362,14 +412,15 @@ func writeSnapshot(ctx context.Context, git *gitcmd.Runner, repo, path string, r
 	return nil
 }
 
-// testRestore restores the snapshot at path into dir, then deletes dir.
+// testRestore restores the snapshot at path, then deletes what it restored.
 // writeSnapshot's checks read the pack's bytes, not its objects, and git
 // copies the mirror's objects into a bundle without checking them: damage in
 // the mirror would pass.
-func testRestore(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, path, dir string) error {
-	err := bundle.Restore(ctx, git, path, dir)
+func (s *session) testRestore(ctx context.Context, path string) error {
+	dir := s.restoreDir()
+	err := bundle.Restore(ctx, s.git, path, dir)
 	if rmErr := os.RemoveAll(dir); rmErr != nil { // else the next run removes it
-		log.WarnContext(ctx, "can't remove the test restore", "err", rmErr)
+		s.log.WarnContext(ctx, "can't remove the test restore", "err", rmErr)
 	}
 	if err != nil {
 		return fmt.Errorf("test restore: %w", err)
@@ -381,14 +432,14 @@ func testRestore(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, path
 // a snapshot with err, and adds to err that the mirror is damaged if they
 // are. Damage there spoils every new snapshot until the mirror is cloned
 // again, and git's errors don't say where the damage is.
-func blameMirror(ctx context.Context, m *mirror.Mirror, err error) error {
+func (s *session) blameMirror(ctx context.Context, err error) error {
 	if ctx.Err() != nil || gitcmd.ExitCode(err) <= 0 {
 		return err // the mirror's data can't have caused it
 	}
 	// Other failures, such as a pack directory that can't be read, are no
 	// reason to delete the mirror.
-	if verifyErr := m.Verify(ctx); mirrorDamaged(verifyErr) && ctx.Err() == nil {
-		return fmt.Errorf("%w; the mirror is damaged: delete %s, and the next run clones it again: %w", err, m.Path, verifyErr)
+	if verifyErr := s.mirror.Verify(ctx); mirrorDamaged(verifyErr) && ctx.Err() == nil {
+		return fmt.Errorf("%w; the mirror is damaged: delete %s, and the next run clones it again: %w", err, s.mirror.Path, verifyErr)
 	}
 	return err
 }

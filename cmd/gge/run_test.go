@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -125,6 +126,18 @@ func TestRun(t *testing.T) {
 			checkOutput(t, "stderr", stderr, tt.wantStderr)
 		})
 	}
+}
+
+// A command that run has no case for fails, rather than start the daemon.
+func TestRunUnimplementedCommand(t *testing.T) {
+	old := commands
+	t.Cleanup(func() { commands = old })
+	commands = append(slices.Clone(old), command{name: "new"})
+	code, _, stderr := runWith(t, append([]string{"new"}, repoFlags(t)...), nil)
+	if code != exitFail {
+		t.Errorf("exit code = %d, want %d", code, exitFail)
+	}
+	checkOutput(t, "stderr", stderr, `level=ERROR msg="this command isn't implemented" command=new`)
 }
 
 func TestRunEnv(t *testing.T) {

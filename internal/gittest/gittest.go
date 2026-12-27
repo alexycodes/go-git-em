@@ -17,8 +17,8 @@ import (
 	"github.com/alexycodes/go-git-em/internal/gitcmd"
 )
 
-// config is the global git config of every test.
-const config = `[user]
+// Config is the global git config of every test.
+const Config = `[user]
 	name = go-git-em tests
 	email = tests@go-git-em.invalid
 [init]
@@ -34,7 +34,7 @@ func Env(t testing.TB) []string {
 	t.Helper()
 	home := t.TempDir()
 	global := filepath.Join(home, ".gitconfig")
-	if err := os.WriteFile(global, []byte(config), 0o644); err != nil {
+	if err := os.WriteFile(global, []byte(Config), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	return []string{
