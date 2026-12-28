@@ -13,22 +13,13 @@ import (
 
 	"github.com/rogpeppe/go-internal/testscript"
 
+	"github.com/alexycodes/go-git-em/internal/gittest"
 	"github.com/alexycodes/go-git-em/internal/schedule"
 )
 
 // The programs go-git-em may run. They are the only programs on a script's PATH,
 // besides go-git-em itself, except on Windows: see toolsPath.
 var declaredTools = []string{"git", "ssh"}
-
-// testGitconfig is the global git config of every script.
-const testGitconfig = `[user]
-	name = go-git-em tests
-	email = tests@go-git-em.invalid
-[init]
-	defaultBranch = main
-[protocol "file"]
-	allow = always
-`
 
 // TestMain lets the test binary run as the gge command inside scripts. There,
 // and in the tests, schedules may be "@every 1s", so the daemon runs in
@@ -107,7 +98,7 @@ func setup(cmdBin string, tools map[string]string) func(*testscript.Env) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(gitconfig, []byte(testGitconfig), 0o644); err != nil {
+		if err := os.WriteFile(gitconfig, []byte(gittest.Config), 0o644); err != nil {
 			return err
 		}
 

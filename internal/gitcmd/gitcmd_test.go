@@ -76,6 +76,23 @@ func TestRunError(t *testing.T) {
 	}
 }
 
+// What git writes to stderr when it succeeds is lost in Run, but not here.
+func TestRunStderr(t *testing.T) {
+	git := &Runner{Path: shtest.Script(t, t.TempDir(), "git", "echo out; echo 'warning: careful' >&2\n"), Env: testEnv(t)}
+	stdout, stderr, err := git.RunStderr(t.Context(), "", "ignored")
+	if string(stdout) != "out\n" || stderr != "warning: careful" || err != nil {
+		t.Errorf("RunStderr = %q, %q, %v", stdout, stderr, err)
+	}
+}
+
+func TestWaitDelay(t *testing.T) {
+	for set, want := range map[time.Duration]time.Duration{0: DefaultWaitDelay, time.Second: time.Second} {
+		if got := (&Runner{WaitDelay: set}).waitDelay(); got != want {
+			t.Errorf("WaitDelay %v: git gets %v, want %v", set, got, want)
+		}
+	}
+}
+
 func TestRunMissingGit(t *testing.T) {
 	git := &Runner{Path: filepath.Join(t.TempDir(), "git"), Env: testEnv(t)}
 	_, err := git.Run(t.Context(), "", "version")
@@ -176,6 +193,58 @@ func TestEnvironment(t *testing.T) {
 	}
 }
 
+// Variables that would make git use another repository don't reach it. Those
+// that hold settings do.
+func TestRepositoryVars(t *testing.T) {
+	settings := []string{"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+	git := &Runner{Env: testEnv(t)}
+	out, err := git.Run(t.Context(), "", "rev-parse", "--local-env-vars")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range strings.FieldsSeq(string(out)) {
+		if got, want := slices.Contains(repositoryVars, name), !slices.Contains(settings, name); got != want {
+			t.Errorf("%s, which git lists as local to a repository, is dropped: %v, want %v", name, got, want)
+		}
+	}
+
+	var base []string
+	for _, name := range slices.Concat(repositoryVars, settings) {
+		base = append(base, name+"=x")
+	}
+	env := (&Runner{Env: base}).environ()
+	for _, name := range repositoryVars {
+		if lookupEnv(env, name) != "" {
+			t.Errorf("git gets %s", name)
+		}
+	}
+	for _, name := range settings {
+		if lookupEnv(env, name) != "x" {
+			t.Errorf("git doesn't get %s", name)
+		}
+	}
+	if len(base) != len(repositoryVars)+len(settings) || slices.Contains(base, "") {
+		t.Errorf("the Runner's own Env changed: %q", base)
+	}
+}
+
+// The environment of another repository's hook points git at that one.
+func TestRunInHook(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	git := &Runner{Env: testEnv(t, "GIT_DIR="+other, "GIT_OBJECT_DIRECTORY="+other, "GIT_COMMON_DIR="+other)}
+	repo := filepath.Join(dir, "repo")
+	if _, err := git.Run(t.Context(), "", "init", "-q", "--bare", repo); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := git.Run(t.Context(), repo, "rev-parse", "--is-bare-repository"); err != nil || string(out) != "true\n" {
+		t.Errorf("rev-parse = %q, %v", out, err)
+	}
+	if _, err := os.Stat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("git used the other repository: %v", err)
+	}
+}
+
 func TestWithEnv(t *testing.T) {
 	fake := shtest.Script(t, t.TempDir(), "git", "env\n")
 	git := &Runner{Path: fake, Env: testEnv(t, "A=base", "B=base")}
@@ -225,6 +294,14 @@ func TestSSHKey(t *testing.T) {
 	want := []string{"-o", "User=tests", "-i", key, "-o", "IdentitiesOnly=yes"}
 	if len(args) < len(want) || !slices.Equal(args[:len(want)], want) {
 		t.Errorf("ssh args = %q, want them to start with %q", args, want)
+	}
+}
+
+// Without a GIT_SSH_COMMAND to add the key to, git runs ssh with it.
+func TestSSHKeyAlone(t *testing.T) {
+	git := &Runner{Env: testEnv(t), SSHKey: "/keys/id_ed25519"}
+	if got, want := lookupEnv(git.environ(), "GIT_SSH_COMMAND"), "ssh -i '/keys/id_ed25519' -o IdentitiesOnly=yes"; got != want {
+		t.Errorf("GIT_SSH_COMMAND = %q, want %q", got, want)
 	}
 }
 

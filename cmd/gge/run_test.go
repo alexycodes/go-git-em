@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,7 +93,9 @@ func TestRun(t *testing.T) {
 		{"check has no dry run", []string{"check", "--dry-run"}, exitUsage, "", "flag provided but not defined: -dry-run"},
 		{"validate has no dry run", []string{"validate", "--dry-run"}, exitUsage, "", "flag provided but not defined: -dry-run"},
 		{"positional argument", []string{"backup", "now"}, exitUsage, "", `unexpected argument "now"`},
-		{"positional argument with credentials", []string{"backup", "https://me:secret@example.com/a.git"}, exitUsage, "", `unexpected argument "https://xxxxx@example.com/a.git"`},
+		{"unknown command with credentials", []string{"https://me:secret@example.com/a.git"}, exitUsage, "", "unknown command \"https://xxxxx\"\n"},
+		{"positional argument with credentials", []string{"backup", "https://me:sec/ret@example.com/a.git"}, exitUsage, "", "unexpected argument \"https://xxxxx\"\n"},
+		{"positional ping URL", []string{"backup", "https://ping.example.com/token"}, exitUsage, "", "unexpected argument \"https://xxxxx\"\n"},
 		{"bad log level", []string{"backup", "--log-level", "loud"}, exitUsage, "", `invalid value "loud" for flag -log-level: must be one of debug, info, warn, error`},
 		{"bad log format", []string{"backup", "--log-format", "xml"}, exitUsage, "", `invalid value "xml" for flag -log-format: must be one of text, json`},
 		{"parallel 0", []string{"cron", "--parallel", "0"}, exitUsage, "", `invalid value "0" for flag -parallel: must be at least 1`},
@@ -123,6 +126,18 @@ func TestRun(t *testing.T) {
 			checkOutput(t, "stderr", stderr, tt.wantStderr)
 		})
 	}
+}
+
+// A command that run has no case for fails, rather than start the daemon.
+func TestRunUnimplementedCommand(t *testing.T) {
+	old := commands
+	t.Cleanup(func() { commands = old })
+	commands = append(slices.Clone(old), command{name: "new"})
+	code, _, stderr := runWith(t, append([]string{"new"}, repoFlags(t)...), nil)
+	if code != exitFail {
+		t.Errorf("exit code = %d, want %d", code, exitFail)
+	}
+	checkOutput(t, "stderr", stderr, `level=ERROR msg="this command isn't implemented" command=new`)
 }
 
 func TestRunEnv(t *testing.T) {

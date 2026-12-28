@@ -56,6 +56,7 @@ func TestRunDryRunLogLines(t *testing.T) {
 		}
 		rest = after
 	}
+	checkErrs(t, logs.String())
 	// Whatever counts backups in the logs mustn't count dry runs.
 	if strings.Contains(logs.String(), "msg=backup") {
 		t.Errorf("a dry run logged a backup:\n%s", logs.String())

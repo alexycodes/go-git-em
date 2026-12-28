@@ -96,6 +96,17 @@ func TestRunOnceLogLines(t *testing.T) {
 			t.Errorf("logs lack %q:\n%s", want, logs.String())
 		}
 	}
+	checkErrs(t, logs.String())
+}
+
+// checkErrs checks that the lines about a failure have an err, and no other.
+func checkErrs(t *testing.T, logs string) {
+	t.Helper()
+	for line := range strings.Lines(logs) {
+		if got, want := strings.Contains(line, " err="), strings.Contains(line, " result=failed "); got != want {
+			t.Errorf("has an err: %v, want %v: %s", got, want, line)
+		}
+	}
 }
 
 // Once cancelled, no backup starts. Each one skipped gets a debug line, and the

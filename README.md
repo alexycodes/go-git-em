@@ -38,7 +38,7 @@ gge check          # check the backups made so far
 
 ## Configuration
 
-Set each key on a repository, or under `defaults` for all of them, except `ping`, which goes on a repository, and `parallel`, at the top level. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
+Set each key on a repository, or under `defaults` for all of them, except `input`, `output` and `ping`, which go on a repository, and `parallel`, at the top level. Relative paths are relative to the config file. On Windows, don't put a path with backslashes in double quotes, where YAML reads `\` as an escape: leave it unquoted, or use forward slashes.
 
 | Key | Default | |
 |---|---|---|
@@ -133,6 +133,7 @@ git clone backups/my-project/snapshots/20261101T030000.000Z.bundle my-project
 - **Git LFS** files aren't backed up, only their pointers. Restore with `GIT_LFS_SKIP_SMUDGE=1 git clone …`.
 - **GitLab's CI refs** (`refs/pipelines/*`, `refs/environments/*`) are in snapshots, so a project that runs pipelines or deploys from GitLab gets a new snapshot on almost every run, and its snapshots keep growing.
 - **Not backed up:** submodules (add each one as its own repository), issues, wikis and other project data.
+- **A shallow clone** can't be backed up: it lacks part of the history. Run `git fetch --unshallow` in it first.
 - **A local repository owned by another user** is refused by git ("dubious ownership"). Run go-git-em as its owner, or add it to git's `safe.directory`.
 - **A broken mirror** fails every run. Damaged data in it fails the runs that write a snapshot, and the error usually says so. With `test_restore: false`, some damage reaches the snapshots unnoticed. Either way, delete `<output>/mirror.git`, and the next run clones it again.
 - **Credentials in a URL** are kept in `mirror.git/config`. Prefer ssh keys or a credential helper.

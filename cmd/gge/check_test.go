@@ -50,6 +50,7 @@ func TestRunCheckLogLines(t *testing.T) {
 			t.Errorf("logs lack %q:\n%s", want, logs.String())
 		}
 	}
+	checkErrs(t, logs.String())
 }
 
 // Nothing damaged is exit 0, even with nothing backed up yet.

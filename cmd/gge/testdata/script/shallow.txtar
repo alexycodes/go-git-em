@@ -1,0 +1,57 @@
+# A shallow clone lacks part of its history, and so would its snapshots: git
+# can't clone those. A backup of one fails and says what to do.
+exec git init -q upstream
+exec git -C upstream commit -q --allow-empty -m one
+exec git -C upstream commit -q --allow-empty -m two
+exec git clone -q --no-local --depth 1 upstream shallow
+
+# The first run, with and without the test restore, which would also fail.
+exits 1 gge backup --config new.yaml
+stderr -count=2 'level=ERROR msg=backup .* result=failed .* err="update the mirror: the input is a shallow clone, without its whole history: run git fetch --unshallow in it"'
+snapshots out-tested 0
+snapshots out-untested 0
+! exists out-tested/mirror.git
+! exists out-untested/mirror.git
+
+# Once it's whole, it backs up.
+exec git -C shallow fetch -q --unshallow
+exits 0 gge backup --config new.yaml
+stderr -count=2 'result=created'
+refs-equal shallow out-tested latest
+
+# An input that became shallow and has commits whose parents the mirror lacks:
+# git leaves those branches as they were, and succeeds.
+exec git clone -q --no-local upstream clone
+exec gge backup --input clone --output out
+exec git -C upstream commit -q --allow-empty -m three
+exec git -C upstream commit -q --allow-empty -m four
+exec git -C clone fetch -q --depth 1
+exec git -C clone reset -q --hard origin/main
+exits 1 gge backup --input clone --output out
+stderr 'result=failed .* err="update the mirror: the input is a shallow clone'
+snapshots out 1
+exec git -C clone fetch -q --unshallow
+exits 0 gge backup --input clone --output out
+stderr 'result=created'
+refs-equal clone out latest
+
+# An input that became shallow, but whose missing commits the mirror has: the
+# snapshot is whole.
+exec git -C clone fetch -q --depth 1
+exec git -C clone rev-parse --is-shallow-repository
+stdout true
+exec git -C clone commit -q --allow-empty -m five
+exits 0 gge backup --input clone --output out
+stderr 'result=created'
+refs-equal clone out latest
+restore out latest restored
+exec git -C restored rev-list --count HEAD
+stdout '^5$'
+
+-- new.yaml --
+repositories:
+  - input: shallow
+    output: out-tested
+  - input: shallow
+    output: out-untested
+    test_restore: false

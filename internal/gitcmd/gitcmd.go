@@ -20,7 +20,7 @@ import (
 // and how long Run waits for output pipes that a leftover helper holds open.
 const DefaultWaitDelay = 5 * time.Second
 
-// stderrTail is how much of the end of git's stderr an Error keeps.
+// stderrTail is how much of the end of git's stderr is kept.
 const stderrTail = 4 << 10
 
 // Runner runs git commands. The zero value runs "git" from PATH with the
@@ -44,6 +44,13 @@ type Runner struct {
 // fails or can't start, the error is an *Error, and the output is whatever git
 // wrote before that.
 func (r *Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	stdout, _, err := r.RunStderr(ctx, dir, args...)
+	return stdout, err
+}
+
+// RunStderr is Run, and also returns the end of git's stderr: git can succeed
+// with a warning that matters.
+func (r *Runner) RunStderr(ctx context.Context, dir string, args ...string) (stdout []byte, stderr string, err error) {
 	path := r.Path
 	if path == "" {
 		path = "git"
@@ -52,17 +59,14 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, e
 	cmd.Dir = dir
 	cmd.Env = r.environ()
 	// Stdin stays nil, which connects it to the null device: nothing can be typed in.
-	var stdout bytes.Buffer
-	stderr := &tailWriter{max: stderrTail}
-	cmd.Stdout = &stdout
-	cmd.Stderr = stderr
-	cmd.WaitDelay = DefaultWaitDelay
-	if r.WaitDelay > 0 {
-		cmd.WaitDelay = r.WaitDelay
-	}
+	var out bytes.Buffer
+	tail := &tailWriter{max: stderrTail}
+	cmd.Stdout = &out
+	cmd.Stderr = tail
+	cmd.WaitDelay = r.waitDelay()
 	g := isolate(cmd)
 
-	err := cmd.Start()
+	err = cmd.Start()
 	if err == nil {
 		if err = g.started(); err != nil {
 			_ = cmd.Process.Kill()
@@ -78,9 +82,16 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, e
 			// Report the timeout or cancellation, not the signal that ended git.
 			err = ctx.Err()
 		}
-		return stdout.Bytes(), &Error{Args: args, Err: err, Stderr: stderr.String()}
+		err = &Error{Args: args, Err: err, Stderr: tail.String()}
 	}
-	return stdout.Bytes(), nil
+	return out.Bytes(), tail.String(), err
+}
+
+func (r *Runner) waitDelay() time.Duration {
+	if r.WaitDelay > 0 {
+		return r.WaitDelay
+	}
+	return DefaultWaitDelay
 }
 
 // WithEnv returns a copy of r whose git also gets kv, KEY=value pairs that
@@ -141,12 +152,36 @@ func parseVersion(version string) ([]int, bool) {
 	return []int{major, minor}, err1 == nil && err2 == nil
 }
 
-// environ returns git's environment: the base environment plus the settings
-// that keep git and its helpers from ever waiting for input. Later entries
-// override earlier ones with the same key.
+// repositoryVars are the variables that point git at a repository, or at parts
+// of one, as in a hook's environment: those that git rev-parse --local-env-vars
+// lists, but GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS, which hold settings.
+var repositoryVars = []string{
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_CONFIG",
+	"GIT_DIR",
+	"GIT_GRAFT_FILE",
+	"GIT_IMPLICIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_INTERNAL_SUPER_PREFIX", // before git 2.40
+	"GIT_NO_REPLACE_OBJECTS",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_PREFIX",
+	"GIT_REPLACE_REF_BASE",
+	"GIT_SHALLOW_FILE",
+	"GIT_WORK_TREE",
+}
+
+// environ returns git's environment: the base environment, without the
+// variables that could make git use another repository, plus the settings that
+// keep git and its helpers from ever waiting for input. Later entries override
+// earlier ones with the same key.
 func (r *Runner) environ() []string {
-	base := r.baseEnv()
-	env := append(slices.Clip(base),
+	base := slices.DeleteFunc(slices.Clone(r.baseEnv()), func(kv string) bool {
+		key, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(repositoryVars, key)
+	})
+	env := append(base,
 		// No username or password prompt on the terminal...
 		"GIT_TERMINAL_PROMPT=0",
 		// ...and no askpass program either. An empty GIT_ASKPASS also stops git

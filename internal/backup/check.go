@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +21,7 @@ const (
 	MirrorIntact    MirrorStatus = "intact"
 	MirrorDamaged   MirrorStatus = "damaged"
 	MirrorMissing   MirrorStatus = "missing"   // not cloned yet, or deleted
-	MirrorUnchecked MirrorStatus = "unchecked" // git verify-pack couldn't run
+	MirrorUnchecked MirrorStatus = "unchecked" // the check itself failed
 )
 
 // CheckResult is what a check found.
@@ -40,8 +39,7 @@ type CheckResult struct {
 // TestRestoreDir. It logs each damaged snapshot, and a damaged mirror, as an
 // error. The error is what stopped the check, or what couldn't be checked.
 func (j *Job) Check(ctx context.Context, full bool) (CheckResult, error) {
-	git := *j.Git
-	log := j.logger()
+	s := j.session()
 	// Every backup run creates the output: without it, nothing was ever
 	// backed up here, or a volume isn't mounted. A check creates nothing.
 	if _, err := os.Stat(j.Repo.Output); err != nil {
@@ -51,34 +49,32 @@ func (j *Job) Check(ctx context.Context, full bool) (CheckResult, error) {
 		}
 		return res, fmt.Errorf("nothing to check: %w", err)
 	}
-	switch unlock, _, err := j.lock(ctx, log); {
+	switch unlock, _, err := s.lock(ctx); {
 	case err == nil:
 		defer unlock()
 	case readOnly(err):
 		// Such as a read-only mount of the backups, which a backup run
 		// elsewhere could still change meanwhile.
-		log.WarnContext(ctx, "can't lock the output, which can't be written: checking it unlocked", "err", err)
+		s.log.WarnContext(ctx, "can't lock the output, which can't be written: checking it unlocked", "err", err)
 	default:
 		return CheckResult{}, err
 	}
 
-	dir := filepath.Join(j.Repo.Output, SnapshotsDir)
-	names, _, err := scan(dir)
+	names, _, err := scan(s.dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return CheckResult{}, err
 	}
-	restoreDir := filepath.Join(j.Repo.Output, TestRestoreDir)
 	var res CheckResult
 	var unchecked []error
 	for _, name := range names {
 		var damaged bool
 		err := j.timed(ctx, func(ctx context.Context) (err error) {
-			damaged, err = checkSnapshot(ctx, &git, log, filepath.Join(dir, name), restoreDir, full)
+			damaged, err = s.checkSnapshot(ctx, filepath.Join(s.dir, name), full)
 			return err
 		})
 		switch {
 		case damaged: // even if a signal came since
-			log.ErrorContext(ctx, "a snapshot is damaged", "snapshot", name, "err", err)
+			s.log.ErrorContext(ctx, "a snapshot is damaged", "snapshot", name, "err", err)
 			res.Damaged++
 		case ctx.Err() != nil:
 			return res, errors.Join(append(unchecked, ctx.Err())...)
@@ -89,19 +85,18 @@ func (j *Job) Check(ctx context.Context, full bool) (CheckResult, error) {
 		res.Snapshots++
 	}
 
-	m := &mirror.Mirror{Path: filepath.Join(j.Repo.Output, MirrorDir), Git: &git}
-	if _, err := os.Stat(m.Path); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(s.mirror.Path); errors.Is(err, fs.ErrNotExist) {
 		res.Mirror = MirrorMissing
 		return res, errors.Join(unchecked...)
 	}
-	err = j.timed(ctx, m.Verify)
+	err = j.timed(ctx, s.mirror.Verify)
 	switch {
 	case err == nil:
 		res.Mirror = MirrorIntact
 	case ctx.Err() != nil:
 		return res, errors.Join(append(unchecked, ctx.Err())...)
 	case mirrorDamaged(err):
-		log.ErrorContext(ctx, "the mirror is damaged: delete it, and the next backup clones it again", "mirror", m.Path, "err", err)
+		s.log.ErrorContext(ctx, "the mirror is damaged: delete it, and the next backup clones it again", "mirror", s.mirror.Path, "err", err)
 		res.Mirror = MirrorDamaged
 	default:
 		unchecked = append(unchecked, fmt.Errorf("mirror: %w", err))
@@ -111,9 +106,9 @@ func (j *Job) Check(ctx context.Context, full bool) (CheckResult, error) {
 }
 
 // checkSnapshot checks the snapshot at path: its checksum, then with full a
-// test restore into dir. damaged reports whether err is about the snapshot's
-// content, rather than about reading it, running git or the context.
-func checkSnapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, path, dir string, full bool) (damaged bool, err error) {
+// test restore. damaged reports whether err is about the snapshot's content,
+// rather than about reading it, running git or the context.
+func (s *session) checkSnapshot(ctx context.Context, path string, full bool) (damaged bool, err error) {
 	if err := bundle.CheckFile(ctx, path); err != nil {
 		// Reading fails with an *fs.PathError. CheckPack's own errors are
 		// about what it read.
@@ -124,10 +119,10 @@ func checkSnapshot(ctx context.Context, git *gitcmd.Runner, log *slog.Logger, pa
 		return false, nil
 	}
 	// A leftover would make the clone fail, and blame the snapshot.
-	if err := os.RemoveAll(dir); err != nil {
+	if err := os.RemoveAll(s.restoreDir()); err != nil {
 		return false, err
 	}
-	err = testRestore(ctx, git, log, path, dir)
+	err = s.testRestore(ctx, path)
 	return gitcmd.ExitCode(err) > 0 && ctx.Err() == nil && !outsideCause(err), err
 }
 

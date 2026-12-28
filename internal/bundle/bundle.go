@@ -36,6 +36,11 @@ func Create(ctx context.Context, git *gitcmd.Runner, repo, path string, exclude 
 // "objectname refname" lines: the form of mirror.Fingerprint. It reads only
 // the bundle's header.
 func Heads(ctx context.Context, git *gitcmd.Runner, repo, path string) ([]string, error) {
+	// git reads a header byte by byte, up to the next line end: for minutes, in
+	// a large file full of zeros.
+	if err := checkHeader(path); err != nil {
+		return nil, err
+	}
 	out, err := git.Run(ctx, "", "--git-dir="+repo, "bundle", "list-heads", path)
 	if err != nil {
 		return nil, err
@@ -46,6 +51,20 @@ func Heads(ctx context.Context, git *gitcmd.Runner, repo, path string) ([]string
 	}
 	slices.Sort(heads)
 	return heads, nil
+}
+
+// checkHeader checks that the file at path has a bundle's header.
+func checkHeader(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	_, _, err = readHeader(f)
+	_ = f.Close() // opened read-only: nothing to lose
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
 // Verify checks a whole bundle: git bundle verify checks the header, then
